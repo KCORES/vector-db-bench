@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>在线 BinaryHeap vs Partial Sort — Top-K 选择策略动画演示</title>
+<style>
+@font-face {
+  font-family: 'Sarasa Fixed SC';
+  src: local('Sarasa Fixed SC'), local('Sarasa Fixed SC Regular'), local('更纱黑体 Fixed SC');
+  font-weight: 400; font-style: normal;
+}
+@font-face {
+  font-family: 'Sarasa Fixed SC';
+  src: local('Sarasa Fixed SC Bold'), local('更纱黑体 Fixed SC Bold');
+  font-weight: 700; font-style: normal;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: 'Sarasa Fixed SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: #f5f5f7; color: #1d1d1f; overflow-x: hidden;
+}
+.hero {
+  text-align: center; padding: 60px 20px 24px;
+  background: linear-gradient(180deg, #fbfbfd 0%, #f5f5f7 100%);
+}
+.hero h1 { font-size: 40px; font-weight: 700; letter-spacing: -0.5px; color: #1d1d1f; margin-bottom: 12px; }
+.hero p { font-size: 16px; color: #86868b; max-width: 800px; margin: 0 auto; line-height: 1.7; }
+.hero .code-ref { font-size: 13px; color: #0071e3; margin-top: 10px; }
+.canvas-section { display: flex; justify-content: center; padding: 16px 20px 8px; overflow-x: auto; }
+canvas { border-radius: 20px; background: #fff; box-shadow: 0 4px 40px rgba(0,0,0,0.06); cursor: pointer; }
+.controls { text-align: center; padding: 8px 20px 24px; }
+.controls button {
+  font-family: inherit; font-size: 14px; font-weight: 600; padding: 10px 28px;
+  border: none; border-radius: 20px; cursor: pointer; margin: 0 6px;
+  transition: all 0.2s ease;
+}
+.btn-primary { background: #0071e3; color: #fff; }
+.btn-primary:hover { background: #0077ed; }
+.btn-secondary { background: #e8e8ed; color: #1d1d1f; }
+.btn-secondary:hover { background: #d2d2d7; }
+.speed-info { font-size: 13px; color: #86868b; margin-top: 12px; }
+.modules {
+  max-width: 1100px; margin: 0 auto; padding: 0 20px 60px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px;
+}
+.card {
+  background: #fff; border-radius: 16px; padding: 28px;
+  box-shadow: 0 2px 20px rgba(0,0,0,0.04);
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+.card:hover { transform: translateY(-4px); box-shadow: 0 8px 40px rgba(0,0,0,0.08); }
+.card h3 { font-size: 17px; font-weight: 700; margin-bottom: 8px; color: #1d1d1f; }
+.card .tag { font-size: 12px; color: #fff; padding: 2px 10px; border-radius: 10px; display: inline-block; margin-bottom: 10px; }
+.card p { font-size: 14px; color: #6e6e73; line-height: 1.6; }
+.card code { font-family: 'Sarasa Fixed SC', monospace; font-size: 13px; background: #f5f5f7; padding: 2px 6px; border-radius: 4px; color: #1d1d1f; }
+footer { text-align: center; padding: 40px 20px; color: #86868b; font-size: 13px; border-top: 1px solid #e8e8ed; }
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <h1>在线 BinaryHeap vs Partial Sort</h1>
+  <p>IVF 搜索后的 Top-K 选择策略对比：gemini-3-pro 的在线最大堆（扫描时即筛选）vs qwen3.5-plus 的 Vec 收集 + select_nth_unstable（先收集再排序）</p>
+  <div class="code-ref">左: gemini-3-pro-preview-turn-3/db.rs → BinaryHeap fold+reduce &nbsp;|&nbsp; 右: qwen3.5-plus-turn-3/db.rs → par_iter + select_nth_unstable</div>
+</div>
+
+<div class="canvas-section">
+  <canvas id="main-canvas" width="2200" height="1100"></canvas>
+</div>
+
+<div class="controls">
+  <button class="btn-primary" id="playBtn" onclick="togglePlay()">⏸ 暂停</button>
+  <button class="btn-secondary" onclick="resetAnim()">↺ 重置</button>
+  <button class="btn-secondary" onclick="stepForward()">▶▶ 下一步</button>
+  <div class="speed-info">候选集: ~14,600 条 &nbsp;|&nbsp; top_k = 10 &nbsp;|&nbsp; Heap 方案: 扫描时维护 10 元素堆 &nbsp;|&nbsp; Vec 方案: 收集全部 → quickselect → 截断</div>
+</div>
+
+<div class="modules">
+  <div class="card">
+    <h3>① BinaryHeap (最大堆)</h3>
+    <span class="tag" style="background:#0071e3">gemini-3-pro 方案</span>
+    <p>每个 rayon 线程维护一个大小为 <code>k=10</code> 的最大堆。扫描候选向量时，计算距离后与堆顶比较：若更小则 <code>pop + push</code>，否则跳过。堆操作 O(log k)，k=10 时约 3-4 次比较。全程无大 Vec 分配。</p>
+  </div>
+  <div class="card">
+    <h3>② rayon fold + reduce</h3>
+    <span class="tag" style="background:#34c759">并行合并</span>
+    <p>多个线程各自维护独立的 heap，扫描完成后通过 <code>reduce</code> 合并：遍历一个 heap 的元素，逐个插入另一个 heap。合并操作量 = 线程数 × k，极其轻量。</p>
+  </div>
+  <div class="card">
+    <h3>③ Vec + select_nth_unstable</h3>
+    <span class="tag" style="background:#ff9500">qwen 方案</span>
+    <p>先通过 <code>par_iter().map().collect()</code> 将所有候选距离收集到一个 Vec（~14,600 元素）。然后调用 <code>select_nth_unstable_by(k)</code> 做 quickselect（O(n)），将第 k 小的元素放到正确位置，再 <code>truncate(k)</code> 截断。</p>
+  </div>
+  <div class="card">
+    <h3>④ 内存开销对比</h3>
+    <span class="tag" style="background:#af52de">关键差异</span>
+    <p>Heap 方案：每线程 10 × 16 bytes = 160 bytes，总计 ~1.3 KB。<br>Vec 方案：14,600 × 12 bytes ≈ <code>175 KB</code>，加上 quickselect 的随机访问模式对 cache 不友好。在每秒 1000+ 次查询下，这些差异会累积。</p>
+  </div>
+  <div class="card">
+    <h3>⑤ 为什么 Heap 更快？</h3>
+    <span class="tag" style="background:#5ac8fa">原理</span>
+    <p>核心优势是<strong>零额外分配</strong>：不需要分配大 Vec，不需要 quickselect 遍历，不需要 truncate。扫描和筛选在同一个循环中完成，数据只被读取一次。对于 top_k=10 远小于候选集 14,600 的场景，堆的 O(n log k) 优于 collect O(n) + quickselect O(n)。</p>
+  </div>
+  <div class="card">
+    <h3>⑥ 适用场景</h3>
+    <span class="tag" style="background:#ff3b30">权衡</span>
+    <p>当 k 很小（如 10）而候选集很大（如 14,600）时，在线 heap 优势明显。但当 k 接近 n 时（如 top-50%），quickselect 的 O(n) 反而更优，因为 heap 的 O(n log k) 中 log k 不再可忽略。向量搜索场景下 k 通常很小，heap 方案几乎总是更优。</p>
+  </div>
+</div>
+
+<footer>BinaryHeap vs Partial Sort — Vector DB Bench Project — Top-K Selection Strategy Comparison</footer>
+
+<script>
+// ─── Canvas Setup ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('main-canvas');
+const ctx = canvas.getContext('2d');
+const dpr = window.devicePixelRatio || 1;
+const W = 2200, H = 1100;
+canvas.width = W * dpr; canvas.height = H * dpr;
+canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+ctx.scale(dpr, dpr);
+
+const C = {
+  accent: '#0071e3', accentLight: '#e8f0fe',
+  text: '#1d1d1f', textSub: '#86868b', textFaint: '#c7c7cc',
+  green: '#34c759', orange: '#ff9500', purple: '#af52de',
+  red: '#ff3b30', teal: '#5ac8fa', pink: '#ff2d55',
+  boxStroke: '#d2d2d7', divider: '#e8e8ed',
+};
+
+// ─── Simulation Data ─────────────────────────────────────────────────────────
+// Simulate ~60 candidate distances (representing 14,600 scaled down for visual)
+// We use 60 items to make the animation readable
+const NUM_CANDIDATES = 60;
+const TOP_K = 10;
+const NUM_THREADS = 4; // rayon threads for heap approach
+
+// Generate random distances (seeded for reproducibility)
+function seededRandom(seed) {
+  let s = seed;
+  return function() { s = (s * 16807 + 0) % 2147483647; return s / 2147483647; };
+}
+const rng = seededRandom(42);
+let candidates = [];
+function generateCandidates() {
+  candidates = [];
+  const r = seededRandom(42);
+  for (let i = 0; i < NUM_CANDIDATES; i++) {
+    candidates.push({ idx: i, dist: +(r() * 100).toFixed(1) });
+  }
+}
+generateCandidates();
+
+// Get the actual top-k for reference
+function getTopK() {
+  return [...candidates].sort((a, b) => a.dist - b.dist).slice(0, TOP_K);
+}
+
+// ─── Animation State ─────────────────────────────────────────────────────────
+let playing = true;
+let time = 0;
+
+// Heap approach state
+const ITEMS_PER_THREAD = Math.ceil(NUM_CANDIDATES / NUM_THREADS);
+let heapScanIdx = 0;        // which candidate is being scanned (0..NUM_CANDIDATES)
+let heapPhase = 'scan';     // 'scan' | 'reduce' | 'done'
+let heapReduceStep = 0;     // which thread's heap is being merged
+let threadHeaps = [[], [], [], []]; // each thread's current heap contents
+
+// Vec approach state
+let vecCollectIdx = 0;       // how many collected (0..NUM_CANDIDATES)
+let vecPhase = 'collect';    // 'collect' | 'quickselect' | 'truncate' | 'sort' | 'done'
+let vecQsProgress = 0;       // quickselect animation progress (0..1)
+let vecTruncProgress = 0;    // truncate animation progress (0..1)
+let vecSortProgress = 0;     // sort animation progress (0..1)
+let vecCollected = [];        // the collected vec
+let vecPartitioned = false;
+
+// Timing
+let frameCount = 0;
+const SCAN_SPEED = 15;       // frames per candidate scan step (5× slower)
+const COLLECT_SPEED = 10;    // frames per collect step (5× slower)
+const QS_DURATION = 450;     // frames for quickselect animation (5× slower)
+const TRUNC_DURATION = 200;
+const SORT_DURATION = 300;
+const REDUCE_DURATION = 150; // frames per reduce step (5× slower)
+
+function togglePlay() {
+  playing = !playing;
+  document.getElementById('playBtn').textContent = playing ? '⏸ 暂停' : '▶ 播放';
+  if (playing) requestAnimationFrame(render);
+}
+
+function resetAnim() {
+  time = 0; frameCount = 0;
+  heapScanIdx = 0; heapPhase = 'scan'; heapReduceStep = 0;
+  threadHeaps = [[], [], [], []];
+  vecCollectIdx = 0; vecPhase = 'collect'; vecQsProgress = 0;
+  vecTruncProgress = 0; vecSortProgress = 0; vecCollected = []; vecPartitioned = false;
+  generateCandidates();
+  if (!playing) render();
+}
+
+function stepForward() {
+  // Advance heap by ~5 candidates
+  for (let s = 0; s < 5; s++) advanceHeap();
+  // Advance vec by ~5 candidates
+  for (let s = 0; s < 5; s++) advanceVec();
+  if (!playing) render();
+}
+
+// ─── Heap Logic ──────────────────────────────────────────────────────────────
+function heapInsert(heap, item) {
+  // Max-heap by distance (largest on top)
+  heap.push(item);
+  // Bubble up
+  let i = heap.length - 1;
+  while (i > 0) {
+    const parent = Math.floor((i - 1) / 2);
+    if (heap[i].dist > heap[parent].dist) {
+      [heap[i], heap[parent]] = [heap[parent], heap[i]];
+      i = parent;
+    } else break;
+  }
+}
+
+function heapPop(heap) {
+  if (heap.length <= 1) return heap.pop();
+  const top = heap[0];
+  heap[0] = heap.pop();
+  // Bubble down
+  let i = 0;
+  while (true) {
+    let largest = i;
+    const l = 2 * i + 1, r = 2 * i + 2;
+    if (l < heap.length && heap[l].dist > heap[largest].dist) largest = l;
+    if (r < heap.length && heap[r].dist > heap[largest].dist) largest = r;
+    if (largest !== i) { [heap[i], heap[largest]] = [heap[largest], heap[i]]; i = largest; }
+    else break;
+  }
+  return top;
+}
+
+function advanceHeap() {
+  if (heapPhase === 'scan' && heapScanIdx < NUM_CANDIDATES) {
+    const c = candidates[heapScanIdx];
+    const threadIdx = Math.floor(heapScanIdx / ITEMS_PER_THREAD);
+    const ti = Math.min(threadIdx, NUM_THREADS - 1);
+    const heap = threadHeaps[ti];
+
+    if (heap.length < TOP_K) {
+      heapInsert(heap, { ...c });
+    } else if (c.dist < heap[0].dist) {
+      heapPop(heap);
+      heapInsert(heap, { ...c });
+    }
+    heapScanIdx++;
+    if (heapScanIdx >= NUM_CANDIDATES) heapPhase = 'reduce';
+  } else if (heapPhase === 'reduce') {
+    // reduce is handled by frame timer in render loop
+  }
+}
+
+function advanceVec() {
+  if (vecPhase === 'collect' && vecCollectIdx < NUM_CANDIDATES) {
+    vecCollected.push({ ...candidates[vecCollectIdx] });
+    vecCollectIdx++;
+    if (vecCollectIdx >= NUM_CANDIDATES) vecPhase = 'quickselect';
+  }
+}
+
+// ─── Drawing Helpers ─────────────────────────────────────────────────────────
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawLabel(text, x, y, color, size, align) {
+  ctx.font = `700 ${size || 13}px "Sarasa Fixed SC", sans-serif`;
+  ctx.fillStyle = color || C.textFaint;
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'top';
+  ctx.fillText(text, x, y);
+}
+
+function drawDistCell(x, y, w, h, dist, highlight, isTopK, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha != null ? alpha : 1;
+  const topK = getTopK();
+  const inTopK = isTopK || topK.some(t => Math.abs(t.dist - dist) < 0.01);
+  roundRect(x, y, w, h, 4);
+  if (highlight === 'active') {
+    ctx.fillStyle = C.accent + '30'; ctx.fill();
+    ctx.strokeStyle = C.accent; ctx.lineWidth = 2; ctx.stroke();
+  } else if (highlight === 'reject') {
+    ctx.fillStyle = C.red + '15'; ctx.fill();
+    ctx.strokeStyle = C.red + '60'; ctx.lineWidth = 1; ctx.stroke();
+  } else if (highlight === 'accept') {
+    ctx.fillStyle = C.green + '25'; ctx.fill();
+    ctx.strokeStyle = C.green; ctx.lineWidth = 1.5; ctx.stroke();
+  } else if (inTopK) {
+    ctx.fillStyle = C.green + '12'; ctx.fill();
+    ctx.strokeStyle = C.green + '50'; ctx.lineWidth = 1; ctx.stroke();
+  } else {
+    ctx.fillStyle = '#f8f8fa'; ctx.fill();
+    ctx.strokeStyle = C.boxStroke; ctx.lineWidth = 1; ctx.stroke();
+  }
+  if (dist != null) {
+    ctx.font = '400 10px "Sarasa Fixed SC", monospace';
+    ctx.fillStyle = C.text; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(dist.toFixed(1), x + w / 2, y + h / 2);
+  }
+  ctx.restore();
+}
+
+function drawHeapTree(heap, cx, cy, label) {
+  // Draw a binary tree visualization of the max-heap
+  if (!heap || heap.length === 0) return;
+  const nodeR = 14;
+  const levelGap = 38;
+  const maxWidth = 220; // fit within thread container
+  const positions = [];
+
+  // Calculate positions for each node in the tree
+  for (let i = 0; i < heap.length; i++) {
+    const level = Math.floor(Math.log2(i + 1));
+    const posInLevel = i - (Math.pow(2, level) - 1);
+    const nodesInLevel = Math.pow(2, level);
+    const levelWidth = Math.min(maxWidth, nodesInLevel * (nodeR * 2 + 8));
+    const startX = cx - levelWidth / 2;
+    const x = startX + (posInLevel + 0.5) * (levelWidth / nodesInLevel);
+    const y = cy + level * levelGap;
+    positions.push({ x, y });
+  }
+
+  // Draw edges
+  ctx.strokeStyle = C.boxStroke; ctx.lineWidth = 1.2;
+  for (let i = 1; i < heap.length; i++) {
+    const parent = Math.floor((i - 1) / 2);
+    ctx.beginPath();
+    ctx.moveTo(positions[parent].x, positions[parent].y + nodeR);
+    ctx.lineTo(positions[i].x, positions[i].y - nodeR);
+    ctx.stroke();
+  }
+
+  // Draw nodes
+  const topK = getTopK();
+  for (let i = 0; i < heap.length; i++) {
+    const { x, y } = positions[i];
+    const isMax = i === 0;
+    const inTopK = topK.some(t => Math.abs(t.dist - heap[i].dist) < 0.01);
+
+    ctx.beginPath(); ctx.arc(x, y, nodeR, 0, Math.PI * 2);
+    ctx.fillStyle = isMax ? (C.orange + '25') : (inTopK ? C.green + '15' : '#f8f8fa');
+    ctx.fill();
+    ctx.strokeStyle = isMax ? C.orange : (inTopK ? C.green + '60' : C.boxStroke);
+    ctx.lineWidth = isMax ? 2 : 1; ctx.stroke();
+
+    ctx.font = `${isMax ? '700' : '400'} 9px "Sarasa Fixed SC", monospace`;
+    ctx.fillStyle = isMax ? C.orange : C.text;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(heap[i].dist.toFixed(1), x, y);
+  }
+
+  // Label
+  if (label) {
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textSub; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+    ctx.fillText(label, cx, cy - nodeR - 8);
+  }
+}
+
+function drawAnimArrow(fx, fy, tx, ty, label, t, color) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.setLineDash([5, 3]); ctx.lineDashOffset = -t * 0.5;
+  ctx.moveTo(fx, fy); ctx.lineTo(tx, ty);
+  ctx.strokeStyle = color || '#b0b0b6';
+  ctx.lineWidth = 1.2; ctx.lineCap = 'round'; ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+  const angle = Math.atan2(ty - fy, tx - fx);
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(tx - 7 * Math.cos(angle - 0.4), ty - 7 * Math.sin(angle - 0.4));
+  ctx.lineTo(tx - 7 * Math.cos(angle + 0.4), ty - 7 * Math.sin(angle + 0.4));
+  ctx.closePath(); ctx.fillStyle = color || '#b0b0b6'; ctx.fill();
+  if (label) {
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textSub; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+    ctx.fillText(label, (fx + tx) / 2, Math.min(fy, ty) - 4);
+  }
+}
+
+// ─── Main Render ─────────────────────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  const midX = W / 2;
+
+  // ── Vertical divider ──
+  ctx.save();
+  ctx.setLineDash([3, 5]); ctx.strokeStyle = C.divider; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(midX, 10); ctx.lineTo(midX, H - 10); ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // LEFT SIDE: BinaryHeap (gemini-3-pro approach)
+  // ════════════════════════════════════════════════════════════════════════════
+  const LX = 40; // left panel start
+
+  drawLabel('方案 A: 在线 BinaryHeap — gemini-3-pro-preview-turn-3', LX, 12, C.accent, 16);
+  drawLabel('扫描时即筛选，每线程维护 k=10 的最大堆', LX, 34, C.textSub, 13);
+
+  // ── Candidate stream (top) ──
+  drawLabel('候选向量流 (IVF 倒排列表)', LX, 65, C.textFaint, 12);
+  const cellW = 32, cellH = 24, cellGap = 2;
+  const streamY = 85;
+
+  for (let i = 0; i < NUM_CANDIDATES; i++) {
+    const x = LX + (i % 30) * (cellW + cellGap);
+    const row = Math.floor(i / 30);
+    const y = streamY + row * (cellH + 4);
+    let hl = null;
+    if (i < heapScanIdx) {
+      const topK = getTopK();
+      const inTopK = topK.some(t => Math.abs(t.dist - candidates[i].dist) < 0.01);
+      hl = inTopK ? 'accept' : null;
+    } else if (i === heapScanIdx && heapPhase === 'scan') {
+      hl = 'active';
+    }
+    drawDistCell(x, y, cellW, cellH, candidates[i].dist, hl, false, i < heapScanIdx ? 0.4 : 1);
+  }
+
+  // ── Current scan indicator ──
+  if (heapPhase === 'scan' && heapScanIdx < NUM_CANDIDATES) {
+    const si = heapScanIdx;
+    const sx = LX + (si % 30) * (cellW + cellGap);
+    const srow = Math.floor(si / 30);
+    const sy = streamY + srow * (cellH + 4);
+    ctx.save();
+    ctx.globalAlpha = 0.25 + 0.15 * Math.sin(time * 0.15);
+    roundRect(sx - 3, sy - 3, cellW + 6, cellH + 6, 6);
+    ctx.fillStyle = C.accent; ctx.fill();
+    ctx.restore();
+
+    // Show comparison with heap top
+    const ti = Math.min(Math.floor(si / ITEMS_PER_THREAD), NUM_THREADS - 1);
+    const heap = threadHeaps[ti];
+    if (heap.length >= TOP_K) {
+      const heapMax = heap[0].dist;
+      const curDist = candidates[si].dist;
+      const willAccept = curDist < heapMax;
+      ctx.font = '700 12px "Sarasa Fixed SC", sans-serif';
+      ctx.fillStyle = willAccept ? C.green : C.red;
+      ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      const compText = willAccept
+        ? `${curDist.toFixed(1)} < 堆顶 ${heapMax.toFixed(1)} → pop+push`
+        : `${curDist.toFixed(1)} ≥ 堆顶 ${heapMax.toFixed(1)} → 跳过`;
+      ctx.fillText(compText, LX + 650, streamY + 5);
+    }
+  }
+
+  // ── Thread heaps ──
+  const heapAreaY = 210;
+  drawLabel('4 个 rayon 线程各自的最大堆 (max-heap, 容量 k=10)', LX, heapAreaY - 5, C.textFaint, 12);
+
+  const threadWidth = 240;
+  for (let t = 0; t < NUM_THREADS; t++) {
+    const tx = LX + t * (threadWidth + 20);
+    const ty = heapAreaY + 18;
+
+    // Thread container
+    const isCurrent = heapPhase === 'scan' &&
+      Math.min(Math.floor(heapScanIdx / ITEMS_PER_THREAD), NUM_THREADS - 1) === t;
+    roundRect(tx, ty, threadWidth, 260, 12);
+    ctx.fillStyle = isCurrent ? '#f0f7ff' : '#fff';
+    ctx.fill();
+    roundRect(tx, ty, threadWidth, 260, 12);
+    ctx.strokeStyle = isCurrent ? C.accent + '80' : C.boxStroke;
+    ctx.lineWidth = isCurrent ? 2 : 1; ctx.stroke();
+
+    drawLabel(`Thread ${t}`, tx + threadWidth / 2, ty + 6, isCurrent ? C.accent : C.textSub, 12, 'center');
+    ctx.font = '400 10px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textFaint; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillText(`候选 ${t * ITEMS_PER_THREAD}..${Math.min((t + 1) * ITEMS_PER_THREAD, NUM_CANDIDATES) - 1}`, tx + threadWidth / 2, ty + 22);
+
+    // Draw heap tree
+    if (threadHeaps[t].length > 0) {
+      drawHeapTree(threadHeaps[t], tx + threadWidth / 2, ty + 68, `堆大小: ${threadHeaps[t].length}`);
+    } else {
+      ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+      ctx.fillStyle = C.textFaint; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('空堆', tx + threadWidth / 2, ty + 130);
+    }
+  }
+
+  // ── Reduce phase ──
+  const reduceY = 500;
+  if (heapPhase === 'reduce' || heapPhase === 'done') {
+    drawLabel('Reduce 阶段: 合并 4 个线程的堆 → 最终 top-10', LX, reduceY, C.purple, 13);
+
+    // Merge visualization: show final merged heap
+    const mergedHeap = [];
+    for (let t = 0; t < NUM_THREADS; t++) {
+      for (const item of threadHeaps[t]) {
+        if (mergedHeap.length < TOP_K) {
+          heapInsert(mergedHeap, { ...item });
+        } else if (item.dist < mergedHeap[0].dist) {
+          heapPop(mergedHeap);
+          heapInsert(mergedHeap, { ...item });
+        }
+      }
+    }
+
+    // Draw merge arrows
+    for (let t = 0; t < NUM_THREADS; t++) {
+      const tx = LX + t * (threadWidth + 20) + threadWidth / 2;
+      drawAnimArrow(tx, reduceY - 20, LX + 480, reduceY + 20, '', time + t * 20, C.purple);
+    }
+
+    // Final result
+    const finalSorted = [...mergedHeap].sort((a, b) => a.dist - b.dist);
+    const resultY = reduceY + 30;
+    drawLabel('最终结果 (sorted top-10):', LX + 520, resultY - 5, C.green, 12);
+    for (let i = 0; i < finalSorted.length; i++) {
+      const x = LX + 520 + i * (cellW + cellGap + 6);
+      drawDistCell(x, resultY + 14, cellW + 4, cellH + 2, finalSorted[i].dist, 'accept');
+    }
+  }
+
+  // Heap progress
+  const heapProgY = 560;
+  const heapProg = heapPhase === 'done' ? 1 : (heapPhase === 'reduce' ? 0.9 : heapScanIdx / NUM_CANDIDATES * 0.85);
+  roundRect(LX, heapProgY, 500, 16, 8);
+  ctx.fillStyle = '#f0f0f2'; ctx.fill();
+  if (heapProg > 0) {
+    roundRect(LX, heapProgY, 500 * heapProg, 16, 8);
+    ctx.fillStyle = C.accent; ctx.fill();
+  }
+  ctx.font = '400 12px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  const heapStatus = heapPhase === 'done' ? '✓ 完成' : (heapPhase === 'reduce' ? '合并中...' : `扫描 ${heapScanIdx}/${NUM_CANDIDATES}`);
+  ctx.fillText(heapStatus, LX + 510, heapProgY + 8);
+
+  if (heapPhase === 'done') {
+    ctx.font = '700 14px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.green;
+    ctx.fillText('内存: ~1.3 KB (4 × 10 × 16B heap)', LX, heapProgY + 30);
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // RIGHT SIDE: Vec + Partial Sort (qwen approach)
+  // ════════════════════════════════════════════════════════════════════════════
+  const RX = midX + 40;
+
+  drawLabel('方案 B: Vec 收集 + select_nth_unstable — qwen3.5-plus-turn-3', RX, 12, C.orange, 16);
+  drawLabel('先收集所有距离到 Vec，再 quickselect + truncate', RX, 34, C.textSub, 13);
+
+  // ── Phase 1: Collect ──
+  drawLabel('阶段 1: par_iter().map().collect() — 收集所有候选距离', RX, 65, C.textFaint, 12);
+
+  for (let i = 0; i < NUM_CANDIDATES; i++) {
+    const x = RX + (i % 30) * (cellW + cellGap);
+    const row = Math.floor(i / 30);
+    const y = streamY + row * (cellH + 4);
+    const collected = i < vecCollectIdx;
+    const isActive = i === vecCollectIdx && vecPhase === 'collect';
+    let hl = isActive ? 'active' : null;
+    drawDistCell(x, y, cellW, cellH, candidates[i].dist, hl, false, collected ? 0.5 : 1);
+  }
+
+  // ── Phase 1 result: the big Vec ──
+  const vecAreaY = 210;
+  drawLabel(`Vec<(u64, f32)> — 已收集 ${vecCollectIdx}/${NUM_CANDIDATES} 个距离值`, RX, vecAreaY - 5, C.textFaint, 12);
+
+  // Draw the collected vec as a long strip
+  const vecCellW = 28, vecCellH = 22, vecCellGap = 1;
+  const vecCols = 30;
+  for (let i = 0; i < vecCollectIdx; i++) {
+    const x = RX + (i % vecCols) * (vecCellW + vecCellGap);
+    const row = Math.floor(i / vecCols);
+    const y = vecAreaY + 14 + row * (vecCellH + 3);
+    const topK = getTopK();
+    const inTopK = topK.some(t => Math.abs(t.dist - candidates[i].dist) < 0.01);
+
+    let hl = null;
+    if (vecPhase === 'quickselect' && inTopK && vecQsProgress > 0.5) hl = 'accept';
+    drawDistCell(x, y, vecCellW, vecCellH, candidates[i].dist, hl, false, 0.7);
+  }
+
+  // Memory usage indicator
+  if (vecCollectIdx > 0) {
+    const memKB = (vecCollectIdx * 12 / 1024).toFixed(1);
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.red; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    ctx.fillText(`内存: ${vecCollectIdx} × 12B = ${memKB} KB (实际场景: 14,600 × 12B ≈ 175 KB)`, RX, vecAreaY + 14 + Math.ceil(vecCollectIdx / vecCols) * (vecCellH + 3) + 6);
+  }
+
+  // ── Phase 2: quickselect ──
+  const qsY = 370;
+  if (vecPhase === 'quickselect' || vecPhase === 'truncate' || vecPhase === 'sort' || vecPhase === 'done') {
+    drawLabel('阶段 2: select_nth_unstable_by(k=10) — O(n) quickselect', RX, qsY, C.orange, 13);
+
+    // Visualize partitioning
+    const sorted = [...candidates].map((c, i) => ({ ...c, origIdx: i }));
+    // Show the partition: elements <= k-th smallest on left, rest on right
+    const topKDists = getTopK().map(t => t.dist);
+    const kthDist = topKDists[TOP_K - 1];
+
+    const partY = qsY + 22;
+    const partCellW = 30, partCellH = 24;
+
+    // Animate the sweep
+    const sweepCount = Math.floor(vecQsProgress * NUM_CANDIDATES);
+
+    // Draw pivot line
+    if (vecQsProgress > 0.3) {
+      ctx.font = '700 12px "Sarasa Fixed SC", monospace';
+      ctx.fillStyle = C.purple; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      ctx.fillText(`pivot ≈ ${kthDist.toFixed(1)} (第 ${TOP_K} 小)`, RX + 400, partY - 2);
+    }
+
+    // Show elements being partitioned
+    let leftCount = 0, rightCount = 0;
+    for (let i = 0; i < Math.min(sweepCount, NUM_CANDIDATES); i++) {
+      const c = candidates[i];
+      const isLeft = c.dist <= kthDist && leftCount < TOP_K;
+      if (isLeft) {
+        const x = RX + leftCount * (partCellW + 2);
+        drawDistCell(x, partY + 18, partCellW, partCellH, c.dist, 'accept');
+        leftCount++;
+      } else {
+        if (rightCount < 20) { // only show first 20 of right partition
+          const x = RX + 360 + rightCount * (partCellW + 2);
+          drawDistCell(x, partY + 18, partCellW, partCellH, c.dist, null, false, 0.35);
+        }
+        rightCount++;
+      }
+    }
+
+    // Partition divider
+    if (vecQsProgress > 0.5) {
+      ctx.save();
+      ctx.setLineDash([3, 3]); ctx.strokeStyle = C.purple; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(RX + 340, partY + 10); ctx.lineTo(RX + 340, partY + 50);
+      ctx.stroke(); ctx.setLineDash([]); ctx.restore();
+      drawLabel('← top-k 区', RX + 120, partY + 50, C.green, 11, 'center');
+      drawLabel('丢弃区 →', RX + 550, partY + 50, C.textFaint, 11, 'center');
+    }
+
+    // QS progress bar
+    roundRect(RX, partY + 68, 400, 12, 6);
+    ctx.fillStyle = '#f0f0f2'; ctx.fill();
+    if (vecQsProgress > 0) {
+      roundRect(RX, partY + 68, 400 * vecQsProgress, 12, 6);
+      ctx.fillStyle = C.orange; ctx.fill();
+    }
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textSub; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(`quickselect: ${(vecQsProgress * 100).toFixed(0)}%`, RX + 410, partY + 74);
+  }
+
+  // ── Phase 3: truncate ──
+  const truncY = 490;
+  if (vecPhase === 'truncate' || vecPhase === 'sort' || vecPhase === 'done') {
+    drawLabel('阶段 3: truncate(k=10) — 丢弃后半部分', RX, truncY, C.purple, 13);
+
+    const topKItems = getTopK();
+    for (let i = 0; i < TOP_K; i++) {
+      const x = RX + i * (cellW + cellGap + 6);
+      drawDistCell(x, truncY + 20, cellW + 4, cellH + 2, topKItems[i].dist, 'accept');
+    }
+
+    // Show discarded
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textFaint; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(`← 保留 ${TOP_K} 个  |  丢弃 ${NUM_CANDIDATES - TOP_K} 个 →`, RX + (TOP_K) * (cellW + cellGap + 6) + 10, truncY + 32);
+  }
+
+  // ── Phase 4: sort ──
+  const sortY = 540;
+  if (vecPhase === 'sort' || vecPhase === 'done') {
+    drawLabel('阶段 4: sort_by() — 对 top-10 做最终排序', RX, sortY, C.green, 13);
+
+    const topKSorted = getTopK();
+    for (let i = 0; i < TOP_K; i++) {
+      const x = RX + i * (cellW + cellGap + 6);
+      drawDistCell(x, sortY + 20, cellW + 4, cellH + 2, topKSorted[i].dist, 'accept');
+    }
+  }
+
+  // Vec progress
+  const vecProgY = 580;
+  let vecProg = 0;
+  if (vecPhase === 'collect') vecProg = vecCollectIdx / NUM_CANDIDATES * 0.5;
+  else if (vecPhase === 'quickselect') vecProg = 0.5 + vecQsProgress * 0.25;
+  else if (vecPhase === 'truncate') vecProg = 0.75 + vecTruncProgress * 0.1;
+  else if (vecPhase === 'sort') vecProg = 0.85 + vecSortProgress * 0.15;
+  else vecProg = 1;
+
+  roundRect(RX, vecProgY, 500, 16, 8);
+  ctx.fillStyle = '#f0f0f2'; ctx.fill();
+  if (vecProg > 0) {
+    roundRect(RX, vecProgY, 500 * vecProg, 16, 8);
+    ctx.fillStyle = C.orange; ctx.fill();
+  }
+  ctx.font = '400 12px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  const vecStatus = {
+    'collect': `收集 ${vecCollectIdx}/${NUM_CANDIDATES}`,
+    'quickselect': 'quickselect 中...',
+    'truncate': 'truncate 中...',
+    'sort': '排序中...',
+    'done': '✓ 完成'
+  }[vecPhase];
+  ctx.fillText(vecStatus, RX + 510, vecProgY + 8);
+
+  if (vecPhase === 'done') {
+    ctx.font = '700 14px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.red;
+    ctx.fillText('内存: ~175 KB (14,600 × 12B Vec 分配)', RX, vecProgY + 30);
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // BOTTOM: Comparison summary
+  // ════════════════════════════════════════════════════════════════════════════
+  const cmpY = 640;
+
+  // Divider
+  ctx.save();
+  ctx.setLineDash([2, 4]); ctx.strokeStyle = C.divider; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(50, cmpY); ctx.lineTo(W - 50, cmpY); ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+
+  drawLabel('性能对比总结', midX, cmpY + 10, C.text, 18, 'center');
+
+  // Comparison table
+  const tableY = cmpY + 40;
+  const colW = 350;
+
+  // Headers
+  const headers = ['', 'BinaryHeap (gemini-3-pro)', 'Vec + Partial Sort (qwen)'];
+  const cols = [200, 500, 900];
+  ctx.font = '700 14px "Sarasa Fixed SC", sans-serif';
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i === 0 ? C.textSub : (i === 1 ? C.accent : C.orange);
+    ctx.textAlign = i === 0 ? 'right' : 'left';
+    ctx.fillText(headers[i], cols[i], tableY);
+  }
+
+  const rows = [
+    ['内存分配', '~1.3 KB (4 × 10 × 16B)', '~175 KB (14,600 × 12B)'],
+    ['扫描方式', '扫描时即筛选 (单遍)', '先全量收集，再处理 (两遍)'],
+    ['Top-K 选择', 'O(n log k) 在线堆维护', 'O(n) quickselect + O(k log k) sort'],
+    ['并行合并', '~80 次 heap 操作', '无需合并（单 Vec）'],
+    ['Cache 友好', '堆常驻 L1 (160B)', 'Vec 可能溢出 L1/L2'],
+    ['适用场景', 'k ≪ n（如 10 vs 14,600）', 'k 较大或需要精确第 k 位'],
+  ];
+
+  ctx.font = '400 13px "Sarasa Fixed SC", sans-serif';
+  for (let r = 0; r < rows.length; r++) {
+    const ry = tableY + 28 + r * 30;
+
+    // Zebra stripe
+    if (r % 2 === 0) {
+      roundRect(180, ry - 10, W - 360, 28, 6);
+      ctx.fillStyle = '#f8f8fa'; ctx.fill();
+    }
+
+    ctx.fillStyle = C.textSub; ctx.textAlign = 'right';
+    ctx.fillText(rows[r][0], cols[0], ry + 4);
+    ctx.fillStyle = C.text; ctx.textAlign = 'left';
+    ctx.fillText(rows[r][1], cols[1], ry + 4);
+    ctx.fillText(rows[r][2], cols[2], ry + 4);
+  }
+
+  // Winner indicator
+  const winY = tableY + 28 + rows.length * 30 + 20;
+  const pulse = 1 + 0.03 * Math.sin(time * 0.08);
+  ctx.save();
+  ctx.translate(midX, winY + 10);
+  ctx.scale(pulse, pulse);
+  ctx.font = '700 20px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.accent; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('当 k=10, n=14,600 时：BinaryHeap 方案内存开销仅为 Vec 方案的 0.7%', 0, 0);
+  ctx.restore();
+
+  // ── Advance animation ──────────────────────────────────────────────────────
+  if (playing) {
+    time++;
+    frameCount++;
+
+    // Advance heap
+    if (frameCount % SCAN_SPEED === 0) advanceHeap();
+
+    // Advance vec
+    if (frameCount % COLLECT_SPEED === 0) advanceVec();
+
+    // Vec phase transitions
+    if (vecPhase === 'quickselect') {
+      vecQsProgress += 1 / QS_DURATION;
+      if (vecQsProgress >= 1) { vecQsProgress = 1; vecPhase = 'truncate'; }
+    } else if (vecPhase === 'truncate') {
+      vecTruncProgress += 1 / TRUNC_DURATION;
+      if (vecTruncProgress >= 1) { vecTruncProgress = 1; vecPhase = 'sort'; }
+    } else if (vecPhase === 'sort') {
+      vecSortProgress += 1 / SORT_DURATION;
+      if (vecSortProgress >= 1) { vecSortProgress = 1; vecPhase = 'done'; }
+    }
+
+    // Heap reduce timing
+    if (heapPhase === 'reduce') {
+      if (frameCount % REDUCE_DURATION === 0) {
+        heapReduceStep++;
+        if (heapReduceStep >= NUM_THREADS) heapPhase = 'done';
+      }
+    }
+
+    requestAnimationFrame(render);
+  }
+}
+
+render();
+</script>
+</body>
+</html>

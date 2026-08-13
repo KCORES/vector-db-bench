@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AVX-512F 加速 L2 距离计算 — 动画演示</title>
+<style>
+@font-face {
+  font-family: 'Sarasa Fixed SC';
+  src: local('Sarasa Fixed SC'), local('Sarasa Fixed SC Regular'), local('更纱黑体 Fixed SC');
+  font-weight: 400; font-style: normal;
+}
+@font-face {
+  font-family: 'Sarasa Fixed SC';
+  src: local('Sarasa Fixed SC Bold'), local('更纱黑体 Fixed SC Bold');
+  font-weight: 700; font-style: normal;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  font-family: 'Sarasa Fixed SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: #f5f5f7; color: #1d1d1f; overflow-x: hidden;
+}
+.hero {
+  text-align: center; padding: 70px 20px 30px;
+  background: linear-gradient(180deg, #fbfbfd 0%, #f5f5f7 100%);
+}
+.hero h1 { font-size: 44px; font-weight: 700; letter-spacing: -0.5px; color: #1d1d1f; margin-bottom: 12px; }
+.hero p { font-size: 17px; color: #86868b; max-width: 700px; margin: 0 auto; line-height: 1.7; }
+.hero .code-ref { font-size: 13px; color: #0071e3; margin-top: 10px; }
+.canvas-section { display: flex; justify-content: center; padding: 20px 20px 10px; overflow-x: auto; }
+canvas { border-radius: 20px; background: #fff; box-shadow: 0 4px 40px rgba(0,0,0,0.06); cursor: pointer; }
+.controls { text-align: center; padding: 10px 20px 30px; }
+.controls button {
+  font-family: inherit; font-size: 14px; font-weight: 600; padding: 10px 28px;
+  border: none; border-radius: 20px; cursor: pointer; margin: 0 6px;
+  transition: all 0.2s ease;
+}
+.btn-primary { background: #0071e3; color: #fff; }
+.btn-primary:hover { background: #0077ed; }
+.btn-secondary { background: #e8e8ed; color: #1d1d1f; }
+.btn-secondary:hover { background: #d2d2d7; }
+.speed-info { font-size: 13px; color: #86868b; margin-top: 12px; }
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <h1>AVX-512F 加速向量距离计算</h1>
+  <p>128 维 L2 距离：标量逐元素运算 vs AVX-512 每次处理 16 个 float32，仅需 8 轮即可完成全部 128 维计算</p>
+  <div class="code-ref">源码：qwen3.5-plus-turn-3/src_best_qps/db.rs → l2_distance_squared_avx512()</div>
+</div>
+
+<div class="canvas-section">
+  <canvas id="main-canvas" width="2200" height="1000"></canvas>
+</div>
+
+<div class="controls">
+  <button class="btn-primary" onclick="togglePlay()">⏸ 暂停</button>
+  <button class="btn-secondary" onclick="resetAnim()">↺ 重置</button>
+  <button class="btn-secondary" onclick="stepForward()">▶▶ 下一步</button>
+  <div class="speed-info" id="speedLabel">标量: 128 次运算 &nbsp;|&nbsp; AVX-512: 8 轮 × 16 lanes = 128 &nbsp;|&nbsp; 理论加速 16×</div>
+</div>
+
+<style>
+.modules {
+  max-width: 1100px; margin: 0 auto; padding: 0 20px 80px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px;
+}
+.card {
+  background: #fff; border-radius: 16px; padding: 28px;
+  box-shadow: 0 2px 20px rgba(0,0,0,0.04);
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+.card:hover { transform: translateY(-4px); box-shadow: 0 8px 40px rgba(0,0,0,0.08); }
+.card h3 { font-size: 17px; font-weight: 700; margin-bottom: 8px; color: #1d1d1f; }
+.card .tag { font-size: 12px; color: #fff; padding: 2px 10px; border-radius: 10px; display: inline-block; margin-bottom: 10px; }
+.card p { font-size: 14px; color: #6e6e73; line-height: 1.6; }
+.card code { font-family: 'Sarasa Fixed SC', monospace; font-size: 13px; background: #f5f5f7; padding: 2px 6px; border-radius: 4px; color: #1d1d1f; }
+footer { text-align: center; padding: 40px 20px; color: #86868b; font-size: 13px; border-top: 1px solid #e8e8ed; }
+</style>
+
+<div class="modules">
+  <div class="card">
+    <h3>① _mm512_loadu_ps</h3>
+    <span class="tag" style="background:#0071e3">加载</span>
+    <p>从内存一次性加载 16 个连续的 <code>f32</code> 到一个 512-bit ZMM 寄存器。无需对齐（unaligned load），对应代码中的 <code>_mm512_loadu_ps(a.as_ptr().add(i))</code>。</p>
+  </div>
+  <div class="card">
+    <h3>② _mm512_sub_ps</h3>
+    <span class="tag" style="background:#ff9500">减法</span>
+    <p>对两个 ZMM 寄存器中的 16 对 <code>f32</code> 同时做减法：<code>diff[k] = a[k] - b[k]</code>，一条指令完成 16 次浮点减法。</p>
+  </div>
+  <div class="card">
+    <h3>③ _mm512_fmadd_ps</h3>
+    <span class="tag" style="background:#34c759">FMA 融合乘加</span>
+    <p>Fused Multiply-Add：<code>sum[k] += diff[k] * diff[k]</code>，一条指令同时完成 16 次乘法和 16 次加法，且无中间舍入误差。这是 AVX-512 的核心加速点。</p>
+  </div>
+  <div class="card">
+    <h3>④ _mm512_reduce_add_ps</h3>
+    <span class="tag" style="background:#af52de">归约</span>
+    <p>将 ZMM 寄存器中 16 个 <code>f32</code> 水平求和为一个标量结果。循环 8 轮后，这个值就是完整的 L2 距离平方和。</p>
+  </div>
+  <div class="card">
+    <h3>⑤ 循环结构</h3>
+    <span class="tag" style="background:#ff3b30">流水线</span>
+    <p><code>for i in (0..128).step_by(16)</code> — 128 维向量被分成 8 个 chunk，每个 chunk 16 个 float。每轮执行 load→load→sub→fma 四条指令，CPU 流水线可以高效调度。</p>
+  </div>
+  <div class="card">
+    <h3>⑥ 为什么快 16×？</h3>
+    <span class="tag" style="background:#5ac8fa">原理</span>
+    <p>标量代码每次处理 1 个 float，需要 128 次减法 + 128 次乘法 + 128 次加法 = 384 次运算。AVX-512 每条指令处理 16 个 float，仅需 8 轮 × 3 条指令 = 24 条指令，数据级并行（SIMD）带来接近 16 倍的吞吐提升。</p>
+  </div>
+</div>
+
+<footer>AVX-512F Acceleration Demo — Vector DB Bench Project</footer>
+
+<script>
+// ─── Setup ───────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('main-canvas');
+const ctx = canvas.getContext('2d');
+const dpr = window.devicePixelRatio || 1;
+const W = 2200, H = 1000;
+canvas.width = W * dpr;
+canvas.height = H * dpr;
+canvas.style.width = W + 'px';
+canvas.style.height = H + 'px';
+ctx.scale(dpr, dpr);
+
+const C = {
+  accent: '#0071e3', accentLight: '#e8f0fe',
+  text: '#1d1d1f', textSub: '#86868b', textFaint: '#c7c7cc',
+  green: '#34c759', orange: '#ff9500', purple: '#af52de',
+  red: '#ff3b30', teal: '#5ac8fa',
+  boxStroke: '#d2d2d7', divider: '#e8e8ed',
+};
+
+// ─── Animation state ─────────────────────────────────────────────────────────
+// Key insight: SIMD processes 16 elements per round, scalar processes 1.
+// So when scalar has done 1 element, SIMD has done 1 full round (16 elements).
+// When scalar reaches element 8, SIMD has completed all 8 rounds (128 dims).
+//
+// Timeline is driven by "ticks". Each tick:
+//   - Scalar advances 1 element (with sub-phases for visual effect)
+//   - SIMD advances 1 full round (4 phases animated within the tick)
+// Total ticks needed: 8 (SIMD finishes at tick 8, scalar at element 8 out of 128)
+// After SIMD finishes, scalar continues alone to 128.
+let playing = true;
+let time = 0;
+let scalarDone = 0;     // 0..128 elements completed
+let simdRound = 0;      // 0..8 rounds completed
+let simdPhase = 0;      // 0..3 within current round (load A, load B, sub, fma)
+let phaseTimer = 0;     // frames within current SIMD phase
+const PHASE_DUR = 24;   // frames per SIMD phase (1 round = 4 * 24 = 96 frames)
+// Scalar advances 1 element per SIMD round (96 frames)
+// After SIMD done (round 8), scalar speeds up to finish remaining 120 elements
+let scalarTimer = 0;
+const SCALAR_SPEED_NORMAL = 96;  // frames per scalar step while SIMD is running
+const SCALAR_SPEED_FAST = 2;     // frames per scalar step after SIMD finishes
+
+function togglePlay() {
+  playing = !playing;
+  document.querySelector('.btn-primary').textContent = playing ? '⏸ 暂停' : '▶ 播放';
+  if (playing) requestAnimationFrame(render);
+}
+function resetAnim() {
+  time = 0; scalarDone = 0; simdRound = 0; simdPhase = 0;
+  phaseTimer = 0; scalarTimer = 0;
+  if (!playing) render();
+}
+function stepForward() {
+  if (simdRound < 8) {
+    simdRound++;
+    scalarDone = Math.min(128, scalarDone + 1);
+    simdPhase = 0; phaseTimer = 0; scalarTimer = 0;
+  } else if (scalarDone < 128) {
+    scalarDone = Math.min(128, scalarDone + 16);
+  }
+  if (!playing) render();
+}
+
+// ─── Drawing helpers ─────────────────────────────────────────────────────────
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawLabel(text, x, y, color, size) {
+  ctx.font = `700 ${size || 13}px "Sarasa Fixed SC", sans-serif`;
+  ctx.fillStyle = color || C.textFaint;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillText(text, x, y);
+}
+
+function drawCell(x, y, w, h, value, color, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha || 1;
+  roundRect(x, y, w, h, 4);
+  ctx.fillStyle = color + '18'; ctx.fill();
+  ctx.strokeStyle = color + '50'; ctx.lineWidth = 1; ctx.stroke();
+  if (value) {
+    ctx.font = '400 10px "Sarasa Fixed SC", monospace';
+    ctx.fillStyle = C.text; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(value, x + w / 2, y + h / 2);
+  }
+  ctx.restore();
+}
+
+function drawAnimArrow(fx, fy, tx, ty, label, t, color) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.setLineDash([5, 3]); ctx.lineDashOffset = -t * 0.5;
+  ctx.moveTo(fx, fy); ctx.lineTo(tx, ty);
+  ctx.strokeStyle = color || '#b0b0b6';
+  ctx.lineWidth = 1.2; ctx.lineCap = 'round'; ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+  const angle = Math.atan2(ty - fy, tx - fx);
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(tx - 7 * Math.cos(angle - 0.4), ty - 7 * Math.sin(angle - 0.4));
+  ctx.lineTo(tx - 7 * Math.cos(angle + 0.4), ty - 7 * Math.sin(angle + 0.4));
+  ctx.closePath(); ctx.fillStyle = color || '#b0b0b6'; ctx.fill();
+  const len = Math.hypot(tx - fx, ty - fy);
+  if (len > 0) {
+    const p = ((t * 1.2) % len) / len;
+    ctx.beginPath();
+    ctx.arc(fx + (tx - fx) * p, fy + (ty - fy) * p, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = C.accent; ctx.globalAlpha = 0.7; ctx.fill(); ctx.globalAlpha = 1;
+  }
+  if (label) {
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textSub; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+    ctx.fillText(label, (fx + tx) / 2, Math.min(fy, ty) - 4);
+  }
+}
+</script>
+
+<script>
+// ─── Main render ─────────────────────────────────────────────────────────────
+// The current SIMD round being animated (for phase display)
+const currentSimdRound = () => Math.min(simdRound, 7);
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  const simdDone = simdRound; // completed rounds (0..8)
+
+  // ── Section divider ──
+  ctx.save();
+  ctx.setLineDash([2, 4]); ctx.strokeStyle = C.divider; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(50, 380); ctx.lineTo(W - 50, 380); ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+
+  drawLabel('SCALAR（标量逐元素） — 每个时钟周期处理 1 个 float', 60, 22, C.textFaint, 14);
+  drawLabel('AVX-512F（SIMD 16-wide） — 每条指令处理 16 个 float', 60, 400, C.textFaint, 14);
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // PART 1: Scalar (top half, y: 45 ~ 370)
+  // ════════════════════════════════════════════════════════════════════════════
+  const scY = 50;
+  const cellW = 14, cellH = 26, cellGap = 1.5;
+  const startX = 140;
+
+  drawLabel('向量 A', 60, scY + 10, C.accent, 14);
+  drawLabel('向量 B', 60, scY + 65, C.red, 14);
+  drawLabel('diff²', 60, scY + 120, C.green, 14);
+  drawLabel('累加器', 60, scY + 195, C.orange, 15);
+
+  // Draw 128 cells for A, B, diff²
+  for (let i = 0; i < 128; i++) {
+    const x = startX + i * (cellW + cellGap);
+    const done = i < scalarDone;
+    const active = i === scalarDone && scalarDone < 128;
+    const alphaVal = done ? 0.3 : (active ? 1 : 0.5);
+
+    drawCell(x, scY, cellW, cellH, '', C.accent, alphaVal);
+    drawCell(x, scY + 55, cellW, cellH, '', C.red, alphaVal);
+
+    if (done) {
+      drawCell(x, scY + 110, cellW, cellH, '', C.green, 0.4);
+    } else if (active) {
+      ctx.save(); ctx.shadowColor = C.green; ctx.shadowBlur = 10;
+      drawCell(x, scY + 110, cellW, cellH, '', C.green, 1);
+      ctx.restore();
+    }
+  }
+
+  // Active element highlight
+  if (scalarDone < 128) {
+    const ax = startX + scalarDone * (cellW + cellGap);
+    ctx.save();
+    ctx.globalAlpha = 0.2 + 0.12 * Math.sin(time * 0.18);
+    roundRect(ax - 2, scY - 4, cellW + 4, 148, 4);
+    ctx.fillStyle = C.orange; ctx.fill();
+    ctx.restore();
+    drawAnimArrow(ax + cellW / 2, scY + cellH + 2, ax + cellW / 2, scY + 53, '', time, C.textSub);
+    drawAnimArrow(ax + cellW / 2, scY + 55 + cellH + 2, ax + cellW / 2, scY + 108, '', time, C.textSub);
+  }
+
+  // Accumulator box
+  const accX = startX + 60, accY = scY + 185;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.06)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 3;
+  roundRect(accX, accY, 220, 40, 12);
+  ctx.fillStyle = '#fff'; ctx.fill(); ctx.restore();
+  roundRect(accX, accY, 220, 40, 12);
+  ctx.strokeStyle = C.orange + '50'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.font = '700 14px "Sarasa Fixed SC", monospace';
+  ctx.fillStyle = C.orange; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(`sum += diff²  (${scalarDone}/128)`, accX + 110, accY + 20);
+
+  // Progress bar
+  const scProg = scalarDone / 128;
+  roundRect(accX + 240, accY + 8, 300, 14, 7);
+  ctx.fillStyle = '#f0f0f2'; ctx.fill();
+  if (scProg > 0) {
+    roundRect(accX + 240, accY + 8, 300 * scProg, 14, 7);
+    ctx.fillStyle = C.orange; ctx.fill();
+  }
+  ctx.font = '400 12px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(`${scalarDone}/128 次标量运算`, accX + 555, accY + 15);
+
+  if (scalarDone >= 128) {
+    ctx.font = '700 15px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.orange; ctx.textAlign = 'left';
+    ctx.fillText('✓ 完成 — 128 次逐元素运算', accX + 555, accY + 34);
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // PART 2: AVX-512 SIMD (bottom half, y: 420 ~ 850)
+  // ════════════════════════════════════════════════════════════════════════════
+  const avxY = 420;
+  drawLabel('ZMM 寄存器 (512-bit = 16 × f32)    每轮: loadu_A → loadu_B → sub → fmadd', 60, avxY, C.accent, 13);
+
+  const roundBoxW = 240, roundBoxH = 310, roundGap = 16;
+  const roundStartX = 60;
+
+  for (let r = 0; r < 8; r++) {
+    const rx = roundStartX + r * (roundBoxW + roundGap);
+    const ry = avxY + 28;
+    const isCurrent = r === currentSimdRound() && simdRound < 8;
+    const isDone = r < simdDone;
+
+    // Round container
+    ctx.save();
+    if (isCurrent) { ctx.shadowColor = C.accent + '40'; ctx.shadowBlur = 20; }
+    roundRect(rx, ry, roundBoxW, roundBoxH, 14);
+    ctx.fillStyle = isCurrent ? '#f0f7ff' : '#fff';
+    ctx.fill(); ctx.restore();
+    roundRect(rx, ry, roundBoxW, roundBoxH, 14);
+    ctx.strokeStyle = isCurrent ? C.accent + '80' : C.boxStroke;
+    ctx.lineWidth = isCurrent ? 2 : 1; ctx.stroke();
+
+    // Round label
+    ctx.font = '700 13px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = isCurrent ? C.accent : (isDone ? C.green : C.textSub);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillText(`Round ${r}`, rx + roundBoxW / 2, ry + 8);
+    ctx.font = '400 11px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.textSub;
+    ctx.fillText(`i = ${r * 16}..${r * 16 + 15}`, rx + roundBoxW / 2, ry + 26);
+
+    // 16 lanes
+    const laneW = 12, laneH = 20, laneGap = 1;
+    const lanesX = rx + (roundBoxW - 16 * (laneW + laneGap)) / 2;
+
+    const phases = [
+      { label: '_mm512_loadu_ps(A)', color: C.accent, py: ry + 56 },
+      { label: '_mm512_loadu_ps(B)', color: C.red, py: ry + 96 },
+      { label: '_mm512_sub_ps', color: C.orange, py: ry + 136 },
+      { label: '_mm512_fmadd_ps', color: C.green, py: ry + 176 },
+    ];
+
+    phases.forEach((ph, pi) => {
+      ctx.font = '400 10px "Sarasa Fixed SC", sans-serif';
+      ctx.fillStyle = C.textSub; ctx.textAlign = 'center';
+      ctx.fillText(ph.label, rx + roundBoxW / 2, ph.py - 5);
+
+      for (let lane = 0; lane < 16; lane++) {
+        const lx = lanesX + lane * (laneW + laneGap);
+        let alpha = 0.15;
+        if (isDone) alpha = 0.55;
+        if (isCurrent) {
+          if (pi < simdPhase) alpha = 0.75;
+          else if (pi === simdPhase) {
+            const laneProgress = phaseTimer / PHASE_DUR;
+            alpha = lane / 16 < laneProgress ? 0.9 : 0.2;
+          }
+        }
+        drawCell(lx, ph.py + 10, laneW, laneH, '', ph.color, alpha);
+      }
+
+      // Animated arrows between phases inside current round
+      if (isCurrent && pi < 3 && pi < simdPhase) {
+        drawAnimArrow(
+          rx + roundBoxW / 2, ph.py + 10 + laneH + 3,
+          rx + roundBoxW / 2, phases[pi + 1].py - 3,
+          '', time + pi * 15, C.accent
+        );
+      }
+    });
+
+    // Accumulator inside round
+    const accRY = ry + 210;
+    roundRect(rx + 16, accRY, roundBoxW - 32, 30, 8);
+    ctx.fillStyle = isDone ? C.green + '20' : (isCurrent ? C.orange + '12' : '#f8f8fa');
+    ctx.fill();
+    roundRect(rx + 16, accRY, roundBoxW - 32, 30, 8);
+    ctx.strokeStyle = isDone ? C.green + '40' : C.boxStroke;
+    ctx.lineWidth = 1; ctx.stroke();
+    ctx.font = '700 11px "Sarasa Fixed SC", monospace';
+    ctx.fillStyle = isDone ? C.green : C.textSub;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(isDone ? '✓ 16 lanes 完成' : (isCurrent ? 'processing 16 lanes...' : 'waiting'), rx + roundBoxW / 2, accRY + 15);
+
+    // Done overlay
+    if (isDone) {
+      ctx.font = '700 24px sans-serif';
+      ctx.fillStyle = C.green; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('✓', rx + roundBoxW / 2, ry + roundBoxH - 40);
+    }
+  }
+
+  // ── Reduce box ──
+  const redX = roundStartX, redY = avxY + 350;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.06)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 3;
+  roundRect(redX, redY, 500, 40, 12);
+  ctx.fillStyle = '#fff'; ctx.fill(); ctx.restore();
+  roundRect(redX, redY, 500, 40, 12);
+  ctx.strokeStyle = C.purple + '50'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(redX, redY + 12); ctx.lineTo(redX, redY + 28);
+  ctx.strokeStyle = C.purple; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.stroke();
+  ctx.font = '700 14px "Sarasa Fixed SC", monospace';
+  ctx.fillStyle = C.purple; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('_mm512_reduce_add_ps → 水平归约 16 lanes 为标量', redX + 16, redY + 20);
+
+  // SIMD progress bar
+  const simdProg = simdDone / 8;
+  roundRect(redX + 530, redY + 8, 300, 14, 7);
+  ctx.fillStyle = '#f0f0f2'; ctx.fill();
+  if (simdProg > 0) {
+    roundRect(redX + 530, redY + 8, 300 * simdProg, 14, 7);
+    ctx.fillStyle = C.accent; ctx.fill();
+  }
+  ctx.font = '400 12px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(`${simdDone}/8 轮 (${simdDone * 16}/128 维)`, redX + 845, redY + 15);
+
+  if (simdDone >= 8) {
+    ctx.font = '700 15px "Sarasa Fixed SC", sans-serif';
+    ctx.fillStyle = C.green; ctx.textAlign = 'left';
+    ctx.fillText('✓ 完成 — 仅 8 轮 SIMD 运算', redX + 845, redY + 34);
+  }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // PART 3: Speedup comparison (bottom of canvas, y: 860 ~ 980)
+  // ════════════════════════════════════════════════════════════════════════════
+  const cmpY = 870;
+
+  // Divider
+  ctx.save();
+  ctx.setLineDash([2, 4]); ctx.strokeStyle = C.divider; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(50, cmpY - 15); ctx.lineTo(W - 50, cmpY - 15); ctx.stroke();
+  ctx.setLineDash([]); ctx.restore();
+
+  drawLabel('加速对比 — 同一时间内完成的工作量', 60, cmpY - 8, C.text, 16);
+
+  // Scalar bar
+  const barStartX = 160, barMaxW = 800;
+  ctx.font = '400 13px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  ctx.fillText('标量', barStartX - 12, cmpY + 32);
+  const scBarW = barMaxW * Math.min(1, scalarDone / 128);
+  if (scBarW > 0) {
+    roundRect(barStartX, cmpY + 18, scBarW, 28, 8);
+    ctx.fillStyle = C.orange + '50'; ctx.fill();
+    roundRect(barStartX, cmpY + 18, scBarW, 28, 8);
+    ctx.strokeStyle = C.orange; ctx.lineWidth = 1; ctx.stroke();
+  }
+  ctx.font = '700 12px "Sarasa Fixed SC", monospace';
+  ctx.fillStyle = C.orange; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(`${scalarDone} 次运算`, barStartX + scBarW + 10, cmpY + 32);
+
+  // SIMD bar
+  ctx.font = '400 13px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'right';
+  ctx.fillText('AVX-512', barStartX - 12, cmpY + 72);
+  const simdBarW = barMaxW * Math.min(1, simdDone / 8);
+  if (simdBarW > 0) {
+    roundRect(barStartX, cmpY + 58, simdBarW, 28, 8);
+    ctx.fillStyle = C.accent + '50'; ctx.fill();
+    roundRect(barStartX, cmpY + 58, simdBarW, 28, 8);
+    ctx.strokeStyle = C.accent; ctx.lineWidth = 1; ctx.stroke();
+  }
+  ctx.font = '700 12px "Sarasa Fixed SC", monospace';
+  ctx.fillStyle = C.accent; ctx.textAlign = 'left';
+  ctx.fillText(`${simdDone} 轮 × 16 = ${simdDone * 16} 维`, barStartX + simdBarW + 10, cmpY + 72);
+
+  // Speedup number — ratio of SIMD throughput vs scalar throughput
+  // At any point during the parallel phase: SIMD has done simdDone*16 dims, scalar has done scalarDone dims
+  // After SIMD finishes (8 rounds = 128 dims), scalar was at 8 dims → 128/8 = 16×
+  // We freeze the ratio at the moment SIMD completes to show the true speedup
+  let speedup;
+  if (simdDone >= 8) {
+    speedup = '16.0'; // SIMD finished 128 dims when scalar had only done 8
+  } else if (simdDone > 0 && scalarDone > 0) {
+    speedup = ((simdDone * 16) / scalarDone).toFixed(1);
+  } else {
+    speedup = '—';
+  }
+  const pulse = 1 + 0.03 * Math.sin(time * 0.08);
+  ctx.save();
+  ctx.translate(barStartX + barMaxW + 280, cmpY + 50);
+  ctx.scale(pulse, pulse);
+  ctx.font = '700 42px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.accent; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(`${speedup}×`, 0, 0);
+  ctx.restore();
+  ctx.font = '400 13px "Sarasa Fixed SC", sans-serif';
+  ctx.fillStyle = C.textSub; ctx.textAlign = 'center';
+  ctx.fillText('SIMD 处理维度 / 标量处理维度', barStartX + barMaxW + 280, cmpY + 82);
+
+  // ── Advance animation ──────────────────────────────────────────────────────
+  if (playing) {
+    time++;
+
+    if (simdRound < 8) {
+      // Phase 1: SIMD still running — scalar advances 1 per SIMD round
+      phaseTimer++;
+      scalarTimer++;
+
+      // Scalar: 1 element per full SIMD round
+      if (scalarTimer >= SCALAR_SPEED_NORMAL) {
+        scalarTimer = 0;
+        if (scalarDone < 128) scalarDone++;
+      }
+
+      // SIMD phase advance
+      if (phaseTimer >= PHASE_DUR) {
+        simdPhase++;
+        phaseTimer = 0;
+        if (simdPhase > 3) {
+          simdPhase = 0;
+          simdRound++;
+        }
+      }
+    } else if (scalarDone < 128) {
+      // Phase 2: SIMD done, scalar continues alone (fast)
+      scalarTimer++;
+      if (scalarTimer >= SCALAR_SPEED_FAST) {
+        scalarTimer = 0;
+        scalarDone++;
+      }
+    }
+
+    requestAnimationFrame(render);
+  }
+}
+
+render();
+</script>
+</body>
+</html>

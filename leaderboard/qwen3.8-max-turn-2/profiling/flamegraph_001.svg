@@ -1,0 +1,3206 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1200" height="1046" onload="init(evt)" viewBox="0 0 1200 1046" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1200.0" height="1046.0" fill="url(#background)"  />
+<text id="title" x="600.00" y="24" >Flame Graph</text>
+<text id="details" x="10.00" y="1029" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1090.00" y="24" >Search</text>
+<text id="ignorecase" x="1174.00" y="24" >ic</text>
+<text id="matched" x="1090.00" y="1029" > </text>
+<g id="frames">
+<g >
+<title>arch_exit_to_user_mode_prepare.isra.0 (12,193,400 samples, 0.02%)</title><rect x="210.3" y="869" width="0.2" height="15.0" fill="rgb(251,215,51)" rx="2" ry="2" />
+<text  x="213.31" y="879.5" ></text>
+</g>
+<g >
+<title>__irq_exit_rcu (13,107,249 samples, 0.02%)</title><rect x="294.3" y="901" width="0.2" height="15.0" fill="rgb(227,101,24)" rx="2" ry="2" />
+<text  x="297.35" y="911.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (113,206,188 samples, 0.14%)</title><rect x="18.6" y="549" width="1.7" height="15.0" fill="rgb(233,129,30)" rx="2" ry="2" />
+<text  x="21.64" y="559.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (11,638,691 samples, 0.01%)</title><rect x="294.2" y="853" width="0.1" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="297.17" y="863.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (227,737,828 samples, 0.29%)</title><rect x="1179.0" y="901" width="3.4" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="1181.98" y="911.5" ></text>
+</g>
+<g >
+<title>__x64_sys_madvise (201,643,086 samples, 0.26%)</title><rect x="297.0" y="853" width="3.1" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="300.04" y="863.5" ></text>
+</g>
+<g >
+<title>consume_stock (32,845,495 samples, 0.04%)</title><rect x="602.5" y="805" width="0.5" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="605.54" y="815.5" ></text>
+</g>
+<g >
+<title>core::slice::sort::unstable::quicksort::quicksort (31,957,311 samples, 0.04%)</title><rect x="253.3" y="949" width="0.5" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="256.31" y="959.5" ></text>
+</g>
+<g >
+<title>unmap_vmas (32,660,172 samples, 0.04%)</title><rect x="618.4" y="789" width="0.5" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="621.42" y="799.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (12,903,204 samples, 0.02%)</title><rect x="253.1" y="885" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="256.12" y="895.5" ></text>
+</g>
+<g >
+<title>__wake_up_common (40,143,433 samples, 0.05%)</title><rect x="214.1" y="133" width="0.6" height="15.0" fill="rgb(248,197,47)" rx="2" ry="2" />
+<text  x="217.07" y="143.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_commit_charge (38,390,496 samples, 0.05%)</title><rect x="205.3" y="805" width="0.6" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="208.27" y="815.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (13,107,249 samples, 0.02%)</title><rect x="294.3" y="949" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="297.35" y="959.5" ></text>
+</g>
+<g >
+<title>__wake_up_sync_key (40,143,433 samples, 0.05%)</title><rect x="214.1" y="197" width="0.6" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="217.07" y="207.5" ></text>
+</g>
+<g >
+<title>skb_copy_datagram_iter (831,742,533 samples, 1.06%)</title><rect x="10.2" y="773" width="12.5" height="15.0" fill="rgb(245,188,45)" rx="2" ry="2" />
+<text  x="13.22" y="783.5" ></text>
+</g>
+<g >
+<title>down_read_trylock (14,018,597 samples, 0.02%)</title><rect x="204.3" y="885" width="0.2" height="15.0" fill="rgb(219,66,15)" rx="2" ry="2" />
+<text  x="207.27" y="895.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (13,542,812 samples, 0.02%)</title><rect x="117.1" y="917" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="120.12" y="927.5" ></text>
+</g>
+<g >
+<title>apparmor_socket_recvmsg (12,588,317 samples, 0.02%)</title><rect x="24.1" y="805" width="0.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="27.13" y="815.5" ></text>
+</g>
+<g >
+<title>irqentry_exit_to_user_mode (12,193,400 samples, 0.02%)</title><rect x="210.3" y="885" width="0.2" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="213.31" y="895.5" ></text>
+</g>
+<g >
+<title>__madvise (201,643,086 samples, 0.26%)</title><rect x="297.0" y="917" width="3.1" height="15.0" fill="rgb(223,85,20)" rx="2" ry="2" />
+<text  x="300.04" y="927.5" ></text>
+</g>
+<g >
+<title>folio_batch_move_lru (26,129,544 samples, 0.03%)</title><rect x="208.3" y="789" width="0.4" height="15.0" fill="rgb(207,10,2)" rx="2" ry="2" />
+<text  x="211.28" y="799.5" ></text>
+</g>
+<g >
+<title>__mod_node_page_state (67,137,548 samples, 0.09%)</title><rect x="612.7" y="773" width="1.0" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="615.74" y="783.5" ></text>
+</g>
+<g >
+<title>cubictcp_cwnd_event (13,576,583 samples, 0.02%)</title><rect x="212.1" y="645" width="0.2" height="15.0" fill="rgb(235,140,33)" rx="2" ry="2" />
+<text  x="215.09" y="655.5" ></text>
+</g>
+<g >
+<title>__mod_memcg_lruvec_state (12,886,493 samples, 0.02%)</title><rect x="208.3" y="725" width="0.2" height="15.0" fill="rgb(247,195,46)" rx="2" ry="2" />
+<text  x="211.28" y="735.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (26,065,092 samples, 0.03%)</title><rect x="23.1" y="325" width="0.4" height="15.0" fill="rgb(210,26,6)" rx="2" ry="2" />
+<text  x="26.09" y="335.5" ></text>
+</g>
+<g >
+<title>alloc_anon_folio (79,269,956 samples, 0.10%)</title><rect x="206.9" y="821" width="1.2" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="209.87" y="831.5" ></text>
+</g>
+<g >
+<title>do_futex (44,177,212 samples, 0.06%)</title><rect x="366.2" y="885" width="0.7" height="15.0" fill="rgb(245,184,44)" rx="2" ry="2" />
+<text  x="369.22" y="895.5" ></text>
+</g>
+<g >
+<title>uncharge_folio (27,257,412 samples, 0.03%)</title><rect x="297.0" y="693" width="0.5" height="15.0" fill="rgb(222,79,19)" rx="2" ry="2" />
+<text  x="300.04" y="703.5" ></text>
+</g>
+<g >
+<title>folio_remove_rmap_ptes (30,596,287 samples, 0.04%)</title><rect x="299.6" y="709" width="0.5" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="302.61" y="719.5" ></text>
+</g>
+<g >
+<title>[unknown] (311,200,716 samples, 0.40%)</title><rect x="211.3" y="949" width="4.7" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="214.28" y="959.5" ></text>
+</g>
+<g >
+<title>folio_add_new_anon_rmap (26,389,896 samples, 0.03%)</title><rect x="208.7" y="821" width="0.4" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="211.67" y="831.5" ></text>
+</g>
+<g >
+<title>bytes::bytes_mut::shared_v_drop (201,643,086 samples, 0.26%)</title><rect x="297.0" y="965" width="3.1" height="15.0" fill="rgb(234,134,32)" rx="2" ry="2" />
+<text  x="300.04" y="975.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (13,263,167 samples, 0.02%)</title><rect x="57.5" y="885" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="60.46" y="895.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::dist16 (14,544,105,698 samples, 18.53%)</title><rect x="370.5" y="949" width="218.6" height="15.0" fill="rgb(226,100,23)" rx="2" ry="2" />
+<text  x="373.47" y="959.5" >vector_db_skeleton::db::dist16</text>
+</g>
+<g >
+<title>_ZN5alloc7raw_vec11finish_grow17h72c317a334a2aa8aE.llvm.7503029637561633699 (8,714,484 samples, 0.01%)</title><rect x="235.2" y="949" width="0.1" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="238.22" y="959.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (13,347,687 samples, 0.02%)</title><rect x="302.8" y="789" width="0.2" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="305.82" y="799.5" ></text>
+</g>
+<g >
+<title>tcp_cleanup_rbuf (93,236,790 samples, 0.12%)</title><rect x="22.7" y="773" width="1.4" height="15.0" fill="rgb(233,130,31)" rx="2" ry="2" />
+<text  x="25.72" y="783.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (11,638,691 samples, 0.01%)</title><rect x="294.2" y="789" width="0.1" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="297.17" y="799.5" ></text>
+</g>
+<g >
+<title>syscall_exit_to_user_mode (14,309,150 samples, 0.02%)</title><rect x="301.4" y="901" width="0.3" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="304.44" y="911.5" ></text>
+</g>
+<g >
+<title>__mod_node_page_state (14,181,730 samples, 0.02%)</title><rect x="208.9" y="773" width="0.2" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="211.86" y="783.5" ></text>
+</g>
+<g >
+<title>__do_softirq (66,246,795 samples, 0.08%)</title><rect x="22.9" y="517" width="1.0" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="25.91" y="527.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (12,903,204 samples, 0.02%)</title><rect x="253.1" y="917" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="256.12" y="927.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::ensure_built_inner (147,651,778 samples, 0.19%)</title><rect x="260.7" y="949" width="2.2" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="263.69" y="959.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (13,546,646 samples, 0.02%)</title><rect x="302.1" y="933" width="0.2" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="305.08" y="943.5" ></text>
+</g>
+<g >
+<title>free_unref_page_commit (32,286,508 samples, 0.04%)</title><rect x="262.4" y="629" width="0.5" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="265.42" y="639.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::CaptureKey&lt;X&gt; as serde_core::de::DeserializeSeed&gt;::deserialize (79,582,637 samples, 0.10%)</title><rect x="28.9" y="965" width="1.2" height="15.0" fill="rgb(236,143,34)" rx="2" ry="2" />
+<text  x="31.86" y="975.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (13,347,687 samples, 0.02%)</title><rect x="302.8" y="885" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="305.82" y="895.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (33,230,685 samples, 0.04%)</title><rect x="673.2" y="869" width="0.5" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="676.15" y="879.5" ></text>
+</g>
+<g >
+<title>syscall_exit_to_user_mode (14,574,745 samples, 0.02%)</title><rect x="10.0" y="885" width="0.2" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="13.00" y="895.5" ></text>
+</g>
+<g >
+<title>_ZN10serde_json2de21Deserializer$LT$R$GT$13parse_integer17hb0f9c32833120b17E.llvm.2615225658284152995 (901,193,446 samples, 1.15%)</title><rect x="264.3" y="965" width="13.5" height="15.0" fill="rgb(229,110,26)" rx="2" ry="2" />
+<text  x="267.26" y="975.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (147,651,778 samples, 0.19%)</title><rect x="260.7" y="917" width="2.2" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="263.69" y="927.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (1,723,753,006 samples, 2.20%)</title><rect x="49.0" y="949" width="25.9" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="51.99" y="959.5" >a..</text>
+</g>
+<g >
+<title>__hrtimer_run_queues (12,438,053 samples, 0.02%)</title><rect x="42.0" y="885" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="45.03" y="895.5" ></text>
+</g>
+<g >
+<title>__next_zones_zonelist (47,123,897 samples, 0.06%)</title><rect x="18.6" y="533" width="0.8" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="21.64" y="543.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (44,177,212 samples, 0.06%)</title><rect x="366.2" y="949" width="0.7" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="369.22" y="959.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (129,312,745 samples, 0.16%)</title><rect x="587.2" y="869" width="1.9" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="590.19" y="879.5" ></text>
+</g>
+<g >
+<title>writev (258,345,624 samples, 0.33%)</title><rect x="211.3" y="901" width="3.9" height="15.0" fill="rgb(216,50,12)" rx="2" ry="2" />
+<text  x="214.28" y="911.5" ></text>
+</g>
+<g >
+<title>do_softirq.part.0 (66,246,795 samples, 0.08%)</title><rect x="22.9" y="533" width="1.0" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="25.91" y="543.5" ></text>
+</g>
+<g >
+<title>sk_forced_mem_schedule (13,517,421 samples, 0.02%)</title><rect x="211.9" y="709" width="0.2" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="214.89" y="719.5" ></text>
+</g>
+<g >
+<title>nf_conntrack_tcp_packet (13,720,625 samples, 0.02%)</title><rect x="212.7" y="533" width="0.2" height="15.0" fill="rgb(237,147,35)" rx="2" ry="2" />
+<text  x="215.70" y="543.5" ></text>
+</g>
+<g >
+<title>alloc_anon_folio (11,638,691 samples, 0.01%)</title><rect x="294.2" y="805" width="0.1" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="297.17" y="815.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (35,213,739 samples, 0.04%)</title><rect x="618.9" y="821" width="0.5" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="621.91" y="831.5" ></text>
+</g>
+<g >
+<title>select_idle_sibling (27,630,383 samples, 0.04%)</title><rect x="214.1" y="37" width="0.4" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="217.07" y="47.5" ></text>
+</g>
+<g >
+<title>unmap_region (147,651,778 samples, 0.19%)</title><rect x="260.7" y="805" width="2.2" height="15.0" fill="rgb(219,64,15)" rx="2" ry="2" />
+<text  x="263.69" y="815.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;std::process::ChildStdin as std::io::Write&gt;::write (13,358,901 samples, 0.02%)</title><rect x="301.7" y="949" width="0.2" height="15.0" fill="rgb(213,37,8)" rx="2" ry="2" />
+<text  x="304.66" y="959.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (35,213,739 samples, 0.04%)</title><rect x="618.9" y="917" width="0.5" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="621.91" y="927.5" ></text>
+</g>
+<g >
+<title>memcg_check_events (36,273,471 samples, 0.05%)</title><rect x="65.4" y="821" width="0.5" height="15.0" fill="rgb(206,4,1)" rx="2" ry="2" />
+<text  x="68.39" y="831.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (13,697,421 samples, 0.02%)</title><rect x="209.5" y="821" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="212.47" y="831.5" ></text>
+</g>
+<g >
+<title>sock_def_readable (40,143,433 samples, 0.05%)</title><rect x="214.1" y="213" width="0.6" height="15.0" fill="rgb(216,54,13)" rx="2" ry="2" />
+<text  x="217.07" y="223.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (13,542,812 samples, 0.02%)</title><rect x="117.1" y="933" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="120.12" y="943.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (2,237,844,738 samples, 2.85%)</title><rect x="42.4" y="965" width="33.7" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="45.44" y="975.5" >[l..</text>
+</g>
+<g >
+<title>folio_add_lru_vma (91,436,846 samples, 0.12%)</title><rect x="71.2" y="837" width="1.3" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="74.16" y="847.5" ></text>
+</g>
+<g >
+<title>__mod_node_page_state (33,510,282 samples, 0.04%)</title><rect x="72.0" y="741" width="0.5" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="75.03" y="751.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (126,955,656 samples, 0.16%)</title><rect x="603.0" y="805" width="1.9" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="606.04" y="815.5" ></text>
+</g>
+<g >
+<title>__mod_memcg_state (12,237,635 samples, 0.02%)</title><rect x="23.3" y="197" width="0.2" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="26.30" y="207.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::VectorDB::bulk_insert (134,700,820 samples, 0.17%)</title><rect x="258.7" y="949" width="2.0" height="15.0" fill="rgb(231,123,29)" rx="2" ry="2" />
+<text  x="261.67" y="959.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (12,235,464 samples, 0.02%)</title><rect x="22.5" y="677" width="0.2" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="25.54" y="687.5" ></text>
+</g>
+<g >
+<title>__tcp_transmit_skb (93,236,790 samples, 0.12%)</title><rect x="22.7" y="709" width="1.4" height="15.0" fill="rgb(231,122,29)" rx="2" ry="2" />
+<text  x="25.72" y="719.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::dist16 (228,937,482 samples, 0.29%)</title><rect x="1186.6" y="965" width="3.4" height="15.0" fill="rgb(226,100,23)" rx="2" ry="2" />
+<text  x="1189.56" y="975.5" ></text>
+</g>
+<g >
+<title>_ZN75_$LT$F$u20$as$u20$axum..handler..Handler$LT$$LP$M$C$T1$C$T2$RP$$C$S$GT$$GT$4call28_$u7b$$u7b$closure$u7d$$u7d$17hab19bb0b2221fff0E.llvm.7588742650684313652 (13,145,124 samples, 0.02%)</title><rect x="235.3" y="949" width="0.2" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="238.35" y="959.5" ></text>
+</g>
+<g >
+<title>handle_pte_fault (441,713,474 samples, 0.56%)</title><rect x="15.3" y="629" width="6.6" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="18.27" y="639.5" ></text>
+</g>
+<g >
+<title>ip_rcv (84,949,349 samples, 0.11%)</title><rect x="213.4" y="357" width="1.3" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="216.39" y="367.5" ></text>
+</g>
+<g >
+<title>__x64_sys_futex (44,177,212 samples, 0.06%)</title><rect x="366.2" y="901" width="0.7" height="15.0" fill="rgb(239,159,38)" rx="2" ry="2" />
+<text  x="369.22" y="911.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (13,542,812 samples, 0.02%)</title><rect x="117.1" y="901" width="0.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="120.12" y="911.5" ></text>
+</g>
+<g >
+<title>tokio-runtime-w (38,521,102,013 samples, 49.08%)</title><rect x="10.0" y="981" width="579.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="13.00" y="991.5" >tokio-runtime-w</text>
+</g>
+<g >
+<title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (62,041,202 samples, 0.08%)</title><rect x="27.9" y="965" width="1.0" height="15.0" fill="rgb(236,145,34)" rx="2" ry="2" />
+<text  x="30.93" y="975.5" ></text>
+</g>
+<g >
+<title>serde_core::ser::SerializeMap::serialize_entry (14,166,344 samples, 0.02%)</title><rect x="303.0" y="965" width="0.2" height="15.0" fill="rgb(253,221,52)" rx="2" ry="2" />
+<text  x="306.02" y="975.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (1,110,340,673 samples, 1.41%)</title><rect x="57.9" y="901" width="16.7" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="60.86" y="911.5" ></text>
+</g>
+<g >
+<title>update_process_times (33,230,685 samples, 0.04%)</title><rect x="673.2" y="837" width="0.5" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="676.15" y="847.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (13,347,687 samples, 0.02%)</title><rect x="302.8" y="949" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="305.82" y="959.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (258,345,624 samples, 0.33%)</title><rect x="211.3" y="885" width="3.9" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="214.28" y="895.5" ></text>
+</g>
+<g >
+<title>ttwu_queue_wakelist (12,513,050 samples, 0.02%)</title><rect x="214.5" y="69" width="0.2" height="15.0" fill="rgb(209,19,4)" rx="2" ry="2" />
+<text  x="217.48" y="79.5" ></text>
+</g>
+<g >
+<title>handle_pte_fault (886,073,079 samples, 1.13%)</title><rect x="601.0" y="853" width="13.3" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="603.96" y="863.5" ></text>
+</g>
+<g >
+<title>__dev_queue_xmit (117,801,470 samples, 0.15%)</title><rect x="213.4" y="517" width="1.8" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="216.39" y="527.5" ></text>
+</g>
+<g >
+<title>folio_remove_rmap_ptes (32,660,172 samples, 0.04%)</title><rect x="618.4" y="709" width="0.5" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="621.42" y="719.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (33,230,685 samples, 0.04%)</title><rect x="673.2" y="901" width="0.5" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="676.15" y="911.5" ></text>
+</g>
+<g >
+<title>__do_softirq (117,801,470 samples, 0.15%)</title><rect x="213.4" y="469" width="1.8" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="216.39" y="479.5" ></text>
+</g>
+<g >
+<title>&lt;hyper_util::server::conn::auto::UpgradeableConnection&lt;I,S,E&gt; as core::future::future::Future&gt;::poll (34,724,758 samples, 0.04%)</title><rect x="24.7" y="965" width="0.5" height="15.0" fill="rgb(239,157,37)" rx="2" ry="2" />
+<text  x="27.71" y="975.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (129,312,745 samples, 0.16%)</title><rect x="587.2" y="805" width="1.9" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="590.19" y="815.5" ></text>
+</g>
+<g >
+<title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (64,499,941 samples, 0.08%)</title><rect x="197.4" y="933" width="1.0" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="200.39" y="943.5" ></text>
+</g>
+<g >
+<title>__wake_up_sync (40,143,433 samples, 0.05%)</title><rect x="214.1" y="149" width="0.6" height="15.0" fill="rgb(215,49,11)" rx="2" ry="2" />
+<text  x="217.07" y="159.5" ></text>
+</g>
+<g >
+<title>ip_local_out (178,158,077 samples, 0.23%)</title><rect x="212.5" y="613" width="2.7" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="215.48" y="623.5" ></text>
+</g>
+<g >
+<title>do_writev (232,225,100 samples, 0.30%)</title><rect x="211.7" y="821" width="3.5" height="15.0" fill="rgb(239,157,37)" rx="2" ry="2" />
+<text  x="214.67" y="831.5" ></text>
+</g>
+<g >
+<title>core::ops::function::impls::&lt;impl core::ops::function::FnMut&lt;A&gt; for &amp;F&gt;::call_mut (243,061,455 samples, 0.31%)</title><rect x="615.8" y="949" width="3.6" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="618.79" y="959.5" ></text>
+</g>
+<g >
+<title>inet_recvmsg (924,979,323 samples, 1.18%)</title><rect x="10.2" y="821" width="13.9" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="13.22" y="831.5" ></text>
+</g>
+<g >
+<title>release_pages (98,752,416 samples, 0.13%)</title><rect x="297.0" y="725" width="1.5" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="300.04" y="735.5" ></text>
+</g>
+<g >
+<title>rw_verify_area (13,358,901 samples, 0.02%)</title><rect x="301.7" y="821" width="0.2" height="15.0" fill="rgb(218,64,15)" rx="2" ry="2" />
+<text  x="304.66" y="831.5" ></text>
+</g>
+<g >
+<title>__lruvec_stat_mod_folio (67,137,548 samples, 0.09%)</title><rect x="612.7" y="805" width="1.0" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="615.74" y="815.5" ></text>
+</g>
+<g >
+<title>realloc (8,714,484 samples, 0.01%)</title><rect x="235.2" y="933" width="0.1" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="238.22" y="943.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (13,263,167 samples, 0.02%)</title><rect x="57.5" y="869" width="0.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="60.46" y="879.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (34,391,129 samples, 0.04%)</title><rect x="1186.0" y="949" width="0.6" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="1189.04" y="959.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_seq (14,390,070 samples, 0.02%)</title><rect x="24.3" y="965" width="0.2" height="15.0" fill="rgb(227,105,25)" rx="2" ry="2" />
+<text  x="27.31" y="975.5" ></text>
+</g>
+<g >
+<title>ip_protocol_deliver_rcu (84,949,349 samples, 0.11%)</title><rect x="213.4" y="309" width="1.3" height="15.0" fill="rgb(215,49,11)" rx="2" ry="2" />
+<text  x="216.39" y="319.5" ></text>
+</g>
+<g >
+<title>unmap_single_vma (32,660,172 samples, 0.04%)</title><rect x="618.4" y="773" width="0.5" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="621.42" y="783.5" ></text>
+</g>
+<g >
+<title>vfs_writev (232,225,100 samples, 0.30%)</title><rect x="211.7" y="805" width="3.5" height="15.0" fill="rgb(238,153,36)" rx="2" ry="2" />
+<text  x="214.67" y="815.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (34,391,129 samples, 0.04%)</title><rect x="1186.0" y="917" width="0.6" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="1189.04" y="927.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;mio::net::tcp::stream::TcpStream as std::io::Read&gt;::read (952,142,385 samples, 1.21%)</title><rect x="10.0" y="965" width="14.3" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="13.00" y="975.5" ></text>
+</g>
+<g >
+<title>zap_pte_range (147,651,778 samples, 0.19%)</title><rect x="260.7" y="725" width="2.2" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="263.69" y="735.5" ></text>
+</g>
+<g >
+<title>arch_exit_to_user_mode_prepare.isra.0 (14,309,150 samples, 0.02%)</title><rect x="301.4" y="885" width="0.3" height="15.0" fill="rgb(251,215,51)" rx="2" ry="2" />
+<text  x="304.44" y="895.5" ></text>
+</g>
+<g >
+<title>free_pages_and_swap_cache (98,752,416 samples, 0.13%)</title><rect x="297.0" y="741" width="1.5" height="15.0" fill="rgb(222,82,19)" rx="2" ry="2" />
+<text  x="300.04" y="751.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (26,488,962 samples, 0.03%)</title><rect x="207.5" y="741" width="0.4" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="210.49" y="751.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (258,345,624 samples, 0.33%)</title><rect x="211.3" y="869" width="3.9" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="214.28" y="879.5" ></text>
+</g>
+<g >
+<title>ip_rcv (54,226,898 samples, 0.07%)</title><rect x="23.1" y="405" width="0.8" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="26.09" y="415.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (13,347,687 samples, 0.02%)</title><rect x="302.8" y="869" width="0.2" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="305.82" y="879.5" ></text>
+</g>
+<g >
+<title>__ip_finish_output (150,012,784 samples, 0.19%)</title><rect x="212.9" y="565" width="2.3" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="215.91" y="575.5" ></text>
+</g>
+<g >
+<title>mas_walk (25,491,489 samples, 0.03%)</title><rect x="215.6" y="821" width="0.4" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="218.57" y="831.5" ></text>
+</g>
+<g >
+<title>folio_add_lru_vma (51,856,854 samples, 0.07%)</title><rect x="612.0" y="821" width="0.7" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="614.96" y="831.5" ></text>
+</g>
+<g >
+<title>folio_lruvec_lock_irqsave (13,065,540 samples, 0.02%)</title><rect x="20.7" y="549" width="0.2" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="23.74" y="559.5" ></text>
+</g>
+<g >
+<title>cfree (201,643,086 samples, 0.26%)</title><rect x="297.0" y="949" width="3.1" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="300.04" y="959.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (14,898,364 samples, 0.02%)</title><rect x="17.8" y="597" width="0.2" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="20.81" y="607.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_uncharge_skmem (12,237,635 samples, 0.02%)</title><rect x="23.3" y="229" width="0.2" height="15.0" fill="rgb(220,72,17)" rx="2" ry="2" />
+<text  x="26.30" y="239.5" ></text>
+</g>
+<g >
+<title>update_process_times (13,263,167 samples, 0.02%)</title><rect x="57.5" y="789" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="60.46" y="799.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (34,391,129 samples, 0.04%)</title><rect x="1186.0" y="901" width="0.6" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="1189.04" y="911.5" ></text>
+</g>
+<g >
+<title>_ZN18vector_db_skeleton2db10nearest_of17h366dd0b56ae0ecefE.llvm.6828890016132796639 (37,445,947,168 samples, 47.71%)</title><rect x="619.4" y="965" width="563.0" height="15.0" fill="rgb(230,115,27)" rx="2" ry="2" />
+<text  x="622.44" y="975.5" >_ZN18vector_db_skeleton2db10nearest_of17h366dd0b56ae0ecefE.llvm.6828890016132..</text>
+</g>
+<g >
+<title>__pte_offset_map_lock (13,720,766 samples, 0.02%)</title><rect x="66.9" y="837" width="0.2" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="69.90" y="847.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (952,142,385 samples, 1.21%)</title><rect x="10.0" y="917" width="14.3" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="13.00" y="927.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (227,737,828 samples, 0.29%)</title><rect x="1179.0" y="933" width="3.4" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="1181.98" y="943.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver_finish (84,949,349 samples, 0.11%)</title><rect x="213.4" y="325" width="1.3" height="15.0" fill="rgb(225,95,22)" rx="2" ry="2" />
+<text  x="216.39" y="335.5" ></text>
+</g>
+<g >
+<title>update_cfs_group (12,237,016 samples, 0.02%)</title><rect x="198.7" y="789" width="0.2" height="15.0" fill="rgb(242,174,41)" rx="2" ry="2" />
+<text  x="201.74" y="799.5" ></text>
+</g>
+<g >
+<title>alloc::raw_vec::RawVec&lt;T,A&gt;::grow_one (138,931,842 samples, 0.18%)</title><rect x="295.0" y="965" width="2.0" height="15.0" fill="rgb(248,200,47)" rx="2" ry="2" />
+<text  x="297.95" y="975.5" ></text>
+</g>
+<g >
+<title>inet_sendmsg (232,225,100 samples, 0.30%)</title><rect x="211.7" y="757" width="3.5" height="15.0" fill="rgb(244,183,43)" rx="2" ry="2" />
+<text  x="214.67" y="767.5" ></text>
+</g>
+<g >
+<title>hrtimer_forward (34,391,129 samples, 0.04%)</title><rect x="1186.0" y="869" width="0.6" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="1189.04" y="879.5" ></text>
+</g>
+<g >
+<title>zap_pmd_range.isra.0 (147,651,778 samples, 0.19%)</title><rect x="260.7" y="741" width="2.2" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="263.69" y="751.5" ></text>
+</g>
+<g >
+<title>_ZN84_$LT$http_body_util..util..BufList$LT$T$GT$$u20$as$u20$bytes..buf..buf_impl..Buf$GT$13copy_to_bytes17h96653eee1036f487E.llvm.14554819955358163811 (13,629,107 samples, 0.02%)</title><rect x="294.7" y="965" width="0.3" height="15.0" fill="rgb(240,162,38)" rx="2" ry="2" />
+<text  x="297.75" y="975.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (13,004,622 samples, 0.02%)</title><rect x="163.3" y="853" width="0.2" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="166.31" y="863.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (13,961,103 samples, 0.02%)</title><rect x="366.0" y="949" width="0.2" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="369.01" y="959.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (988,386,703 samples, 1.26%)</title><rect x="599.9" y="901" width="14.9" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="602.90" y="911.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (13,629,107 samples, 0.02%)</title><rect x="294.7" y="917" width="0.3" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="297.75" y="927.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (13,075,974 samples, 0.02%)</title><rect x="205.1" y="805" width="0.2" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="208.08" y="815.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (13,711,578 samples, 0.02%)</title><rect x="234.6" y="933" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="237.59" y="943.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (71,422,047 samples, 0.09%)</title><rect x="364.7" y="933" width="1.1" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="367.71" y="943.5" ></text>
+</g>
+<g >
+<title>net_rx_action (117,801,470 samples, 0.15%)</title><rect x="213.4" y="437" width="1.8" height="15.0" fill="rgb(240,164,39)" rx="2" ry="2" />
+<text  x="216.39" y="447.5" ></text>
+</g>
+<g >
+<title>folio_add_new_anon_rmap (67,137,548 samples, 0.09%)</title><rect x="612.7" y="821" width="1.0" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="615.74" y="831.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (53,489,922 samples, 0.07%)</title><rect x="19.4" y="517" width="0.8" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="22.35" y="527.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (12,438,053 samples, 0.02%)</title><rect x="42.0" y="901" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="45.03" y="911.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock (35,230,147 samples, 0.04%)</title><rect x="606.9" y="821" width="0.5" height="15.0" fill="rgb(239,160,38)" rx="2" ry="2" />
+<text  x="609.92" y="831.5" ></text>
+</g>
+<g >
+<title>folio_add_lru (91,436,846 samples, 0.12%)</title><rect x="71.2" y="821" width="1.3" height="15.0" fill="rgb(208,17,4)" rx="2" ry="2" />
+<text  x="74.16" y="831.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (13,347,687 samples, 0.02%)</title><rect x="302.8" y="901" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="305.82" y="911.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (180,376,312 samples, 0.23%)</title><rect x="1179.2" y="853" width="2.7" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="1182.20" y="863.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (921,306,387 samples, 1.17%)</title><rect x="600.4" y="885" width="13.9" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="603.43" y="895.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (129,312,745 samples, 0.16%)</title><rect x="587.2" y="885" width="1.9" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="590.19" y="895.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (33,230,685 samples, 0.04%)</title><rect x="673.2" y="885" width="0.5" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="676.15" y="895.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (13,004,622 samples, 0.02%)</title><rect x="163.3" y="869" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="166.31" y="879.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (533,227,110 samples, 0.68%)</title><rect x="14.7" y="693" width="8.0" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="17.71" y="703.5" ></text>
+</g>
+<g >
+<title>folio_prep_large_rmappable (91,348,459 samples, 0.12%)</title><rect x="607.9" y="805" width="1.4" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="610.95" y="815.5" ></text>
+</g>
+<g >
+<title>realloc (935,715,183 samples, 1.19%)</title><rect x="280.3" y="949" width="14.0" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="283.28" y="959.5" ></text>
+</g>
+<g >
+<title>_ZN86_$LT$axum..json..Json$LT$T$GT$$u20$as$u20$axum_core..extract..FromRequest$LT$S$GT$$GT$12from_request28_$u7b$$u7b$closure$u7d$$u7d$17h0e2ae3283969bb4dE.llvm.16997579078894707024 (12,851,207 samples, 0.02%)</title><rect x="215.4" y="933" width="0.2" height="15.0" fill="rgb(238,156,37)" rx="2" ry="2" />
+<text  x="218.38" y="943.5" ></text>
+</g>
+<g >
+<title>tcp_recvmsg (924,979,323 samples, 1.18%)</title><rect x="10.2" y="805" width="13.9" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="13.22" y="815.5" ></text>
+</g>
+<g >
+<title>percpu_counter_add_batch (12,083,979 samples, 0.02%)</title><rect x="74.4" y="837" width="0.2" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="77.37" y="847.5" ></text>
+</g>
+<g >
+<title>get_pfnblock_flags_mask (14,393,225 samples, 0.02%)</title><rect x="297.9" y="693" width="0.2" height="15.0" fill="rgb(227,103,24)" rx="2" ry="2" />
+<text  x="300.89" y="703.5" ></text>
+</g>
+<g >
+<title>update_process_times (129,312,745 samples, 0.16%)</title><rect x="587.2" y="821" width="1.9" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="590.19" y="831.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (147,651,778 samples, 0.19%)</title><rect x="260.7" y="901" width="2.2" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="263.69" y="911.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_commit_charge (51,850,434 samples, 0.07%)</title><rect x="16.6" y="581" width="0.8" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="19.64" y="591.5" ></text>
+</g>
+<g >
+<title>set_ptes.isra.0 (12,819,123 samples, 0.02%)</title><rect x="21.7" y="613" width="0.2" height="15.0" fill="rgb(248,199,47)" rx="2" ry="2" />
+<text  x="24.72" y="623.5" ></text>
+</g>
+<g >
+<title>ktime_get_update_offsets_now (12,903,204 samples, 0.02%)</title><rect x="253.1" y="869" width="0.2" height="15.0" fill="rgb(243,178,42)" rx="2" ry="2" />
+<text  x="256.12" y="879.5" ></text>
+</g>
+<g >
+<title>ksys_write (13,358,901 samples, 0.02%)</title><rect x="301.7" y="853" width="0.2" height="15.0" fill="rgb(205,4,1)" rx="2" ry="2" />
+<text  x="304.66" y="863.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (13,347,687 samples, 0.02%)</title><rect x="302.8" y="805" width="0.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="305.82" y="815.5" ></text>
+</g>
+<g >
+<title>update_process_times (45,170,315 samples, 0.06%)</title><rect x="364.7" y="837" width="0.7" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="367.71" y="847.5" ></text>
+</g>
+<g >
+<title>ip_finish_output (150,012,784 samples, 0.19%)</title><rect x="212.9" y="581" width="2.3" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="215.91" y="591.5" ></text>
+</g>
+<g >
+<title>&lt;tokio::runtime::task::core::TaskIdGuard as core::ops::drop::Drop&gt;::drop (14,639,548 samples, 0.02%)</title><rect x="42.2" y="965" width="0.2" height="15.0" fill="rgb(216,54,12)" rx="2" ry="2" />
+<text  x="45.22" y="975.5" ></text>
+</g>
+<g >
+<title>unmap_single_vma (102,890,670 samples, 0.13%)</title><rect x="298.5" y="773" width="1.6" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="301.53" y="783.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (13,263,167 samples, 0.02%)</title><rect x="57.5" y="805" width="0.2" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="60.46" y="815.5" ></text>
+</g>
+<g >
+<title>alloc_pages_mpol (269,482,871 samples, 0.34%)</title><rect x="67.1" y="805" width="4.1" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="70.11" y="815.5" ></text>
+</g>
+<g >
+<title>lru_gen_add_folio (26,129,544 samples, 0.03%)</title><rect x="208.3" y="757" width="0.4" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="211.28" y="767.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (12,903,204 samples, 0.02%)</title><rect x="253.1" y="933" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="256.12" y="943.5" ></text>
+</g>
+<g >
+<title>&lt;hyper::proto::h1::dispatch::Server&lt;S,hyper::body::incoming::Incoming&gt; as hyper::proto::h1::dispatch::Dispatch&gt;::recv_msg (12,040,754 samples, 0.02%)</title><rect x="24.5" y="965" width="0.2" height="15.0" fill="rgb(231,124,29)" rx="2" ry="2" />
+<text  x="27.53" y="975.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (147,651,778 samples, 0.19%)</title><rect x="260.7" y="885" width="2.2" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="263.69" y="895.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (629,054,914 samples, 0.80%)</title><rect x="284.9" y="933" width="9.4" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="287.89" y="943.5" ></text>
+</g>
+<g >
+<title>update_load_avg (12,438,053 samples, 0.02%)</title><rect x="42.0" y="789" width="0.2" height="15.0" fill="rgb(240,165,39)" rx="2" ry="2" />
+<text  x="45.03" y="799.5" ></text>
+</g>
+<g >
+<title>__rmqueue_pcplist (51,973,507 samples, 0.07%)</title><rect x="70.4" y="741" width="0.8" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="73.38" y="751.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (13,263,167 samples, 0.02%)</title><rect x="57.5" y="741" width="0.2" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="60.46" y="751.5" ></text>
+</g>
+<g >
+<title>__next_zones_zonelist (35,001,344 samples, 0.04%)</title><rect x="609.3" y="757" width="0.5" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="612.32" y="767.5" ></text>
+</g>
+<g >
+<title>mt_find (28,774,612 samples, 0.04%)</title><rect x="22.1" y="629" width="0.4" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="25.11" y="639.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::dist16 (33,839,845,906 samples, 43.11%)</title><rect x="673.7" y="949" width="508.7" height="15.0" fill="rgb(226,100,23)" rx="2" ry="2" />
+<text  x="676.65" y="959.5" >vector_db_skeleton::db::dist16</text>
+</g>
+<g >
+<title>net_rx_action (66,246,795 samples, 0.08%)</title><rect x="22.9" y="485" width="1.0" height="15.0" fill="rgb(240,164,39)" rx="2" ry="2" />
+<text  x="25.91" y="495.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (14,082,673 samples, 0.02%)</title><rect x="60.4" y="821" width="0.2" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="63.37" y="831.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (14,181,730 samples, 0.02%)</title><rect x="208.9" y="789" width="0.2" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="211.86" y="799.5" ></text>
+</g>
+<g >
+<title>__mod_node_page_state (13,243,051 samples, 0.02%)</title><rect x="208.5" y="725" width="0.2" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="211.47" y="735.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (952,142,385 samples, 1.21%)</title><rect x="10.0" y="901" width="14.3" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="13.00" y="911.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (66,246,795 samples, 0.08%)</title><rect x="22.9" y="501" width="1.0" height="15.0" fill="rgb(238,156,37)" rx="2" ry="2" />
+<text  x="25.91" y="511.5" ></text>
+</g>
+<g >
+<title>free_unref_page (13,827,457 samples, 0.02%)</title><rect x="23.1" y="213" width="0.2" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="26.09" y="223.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (13,004,622 samples, 0.02%)</title><rect x="163.3" y="773" width="0.2" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="166.31" y="783.5" ></text>
+</g>
+<g >
+<title>__count_memcg_events (22,316,455 samples, 0.03%)</title><rect x="65.1" y="805" width="0.3" height="15.0" fill="rgb(250,211,50)" rx="2" ry="2" />
+<text  x="68.06" y="815.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (32,660,172 samples, 0.04%)</title><rect x="618.4" y="677" width="0.5" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="621.42" y="687.5" ></text>
+</g>
+<g >
+<title>all (78,488,352,162 samples, 100%)</title><rect x="10.0" y="997" width="1180.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="13.00" y="1007.5" ></text>
+</g>
+<g >
+<title>nft_do_chain (14,197,729 samples, 0.02%)</title><rect x="23.7" y="357" width="0.2" height="15.0" fill="rgb(227,103,24)" rx="2" ry="2" />
+<text  x="26.69" y="367.5" ></text>
+</g>
+<g >
+<title>core::str::converts::from_utf8 (13,052,173 samples, 0.02%)</title><rect x="300.5" y="965" width="0.2" height="15.0" fill="rgb(224,91,21)" rx="2" ry="2" />
+<text  x="303.47" y="975.5" ></text>
+</g>
+<g >
+<title>_RNvCsj3IbkTTFM3W_7___rustc11___rdl_alloc (12,293,540 samples, 0.02%)</title><rect x="263.9" y="965" width="0.2" height="15.0" fill="rgb(211,29,7)" rx="2" ry="2" />
+<text  x="266.87" y="975.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (201,643,086 samples, 0.26%)</title><rect x="297.0" y="885" width="3.1" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="300.04" y="895.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb (54,226,898 samples, 0.07%)</title><rect x="23.1" y="437" width="0.8" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="26.09" y="447.5" ></text>
+</g>
+<g >
+<title>folio_add_lru_vma (26,129,544 samples, 0.03%)</title><rect x="208.3" y="821" width="0.4" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="211.28" y="831.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (79,269,956 samples, 0.10%)</title><rect x="206.9" y="773" width="1.2" height="15.0" fill="rgb(233,129,30)" rx="2" ry="2" />
+<text  x="209.87" y="783.5" ></text>
+</g>
+<g >
+<title>handle_pte_fault (11,638,691 samples, 0.01%)</title><rect x="294.2" y="837" width="0.1" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="297.17" y="847.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (428,894,351 samples, 0.55%)</title><rect x="15.3" y="613" width="6.4" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="18.27" y="623.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (246,608,700 samples, 0.31%)</title><rect x="10.2" y="725" width="3.7" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="13.22" y="735.5" ></text>
+</g>
+<g >
+<title>__update_load_avg_se (33,230,685 samples, 0.04%)</title><rect x="673.2" y="773" width="0.5" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="676.15" y="783.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (54,873,582 samples, 0.07%)</title><rect x="205.9" y="805" width="0.8" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="208.85" y="815.5" ></text>
+</g>
+<g >
+<title>irq_exit_rcu (13,107,249 samples, 0.02%)</title><rect x="294.3" y="917" width="0.2" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="297.35" y="927.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_uncharge_list (27,257,412 samples, 0.03%)</title><rect x="297.0" y="709" width="0.5" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="300.04" y="719.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (13,546,646 samples, 0.02%)</title><rect x="302.1" y="949" width="0.2" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="305.08" y="959.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_struct (116,292,351 samples, 0.15%)</title><rect x="117.3" y="949" width="1.8" height="15.0" fill="rgb(229,114,27)" rx="2" ry="2" />
+<text  x="120.33" y="959.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (129,312,745 samples, 0.16%)</title><rect x="587.2" y="933" width="1.9" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="590.19" y="943.5" ></text>
+</g>
+<g >
+<title>__x64_sys_writev (232,225,100 samples, 0.30%)</title><rect x="211.7" y="837" width="3.5" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="214.67" y="847.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (36,133,168 samples, 0.05%)</title><rect x="59.8" y="821" width="0.6" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="62.83" y="831.5" ></text>
+</g>
+<g >
+<title>lru_gen_add_folio (49,814,148 samples, 0.06%)</title><rect x="71.8" y="773" width="0.7" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="74.78" y="783.5" ></text>
+</g>
+<g >
+<title>[unknown] (2,016,117,247 samples, 2.57%)</title><rect x="589.1" y="965" width="30.3" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="592.13" y="975.5" >[u..</text>
+</g>
+<g >
+<title>__lruvec_stat_mod_folio (12,080,814 samples, 0.02%)</title><rect x="21.5" y="581" width="0.2" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="24.54" y="591.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (12,438,053 samples, 0.02%)</title><rect x="42.0" y="917" width="0.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="45.03" y="927.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (33,230,685 samples, 0.04%)</title><rect x="673.2" y="853" width="0.5" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="676.15" y="863.5" ></text>
+</g>
+<g >
+<title>account_user_time (33,025,340 samples, 0.04%)</title><rect x="1179.2" y="805" width="0.5" height="15.0" fill="rgb(225,96,23)" rx="2" ry="2" />
+<text  x="1182.20" y="815.5" ></text>
+</g>
+<g >
+<title>&lt;serde_core::de::impls::&lt;impl serde_core::de::Deserialize for alloc::vec::Vec&lt;T&gt;&gt;::deserialize::VecVisitor&lt;T&gt; as serde_core::de::Visitor&gt;::visit_seq (179,459,283 samples, 0.23%)</title><rect x="25.2" y="965" width="2.7" height="15.0" fill="rgb(214,45,10)" rx="2" ry="2" />
+<text  x="28.23" y="975.5" ></text>
+</g>
+<g >
+<title>folio_batch_move_lru (91,436,846 samples, 0.12%)</title><rect x="71.2" y="805" width="1.3" height="15.0" fill="rgb(207,10,2)" rx="2" ry="2" />
+<text  x="74.16" y="815.5" ></text>
+</g>
+<g >
+<title>update_process_times (25,980,662 samples, 0.03%)</title><rect x="198.5" y="821" width="0.4" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="201.53" y="831.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (35,213,739 samples, 0.04%)</title><rect x="618.9" y="885" width="0.5" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="621.91" y="895.5" ></text>
+</g>
+<g >
+<title>error_entry (12,597,760 samples, 0.02%)</title><rect x="13.9" y="725" width="0.2" height="15.0" fill="rgb(240,163,39)" rx="2" ry="2" />
+<text  x="16.93" y="735.5" ></text>
+</g>
+<g >
+<title>malloc (12,127,556 samples, 0.02%)</title><rect x="198.2" y="917" width="0.2" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="201.18" y="927.5" ></text>
+</g>
+<g >
+<title>_ZN5alloc7raw_vec11finish_grow17h696ee5cf3527351bE.llvm.6150719970652260465 (32,961,342 samples, 0.04%)</title><rect x="277.8" y="965" width="0.5" height="15.0" fill="rgb(220,70,16)" rx="2" ry="2" />
+<text  x="280.81" y="975.5" ></text>
+</g>
+<g >
+<title>core::ops::function::impls::&lt;impl core::ops::function::FnMut&lt;A&gt; for &amp;F&gt;::call_mut (276,248,252 samples, 0.35%)</title><rect x="1182.4" y="965" width="4.2" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="1185.40" y="975.5" ></text>
+</g>
+<g >
+<title>blk_cgroup_congested (14,143,936 samples, 0.02%)</title><rect x="208.1" y="821" width="0.2" height="15.0" fill="rgb(250,211,50)" rx="2" ry="2" />
+<text  x="211.07" y="831.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (14,309,150 samples, 0.02%)</title><rect x="301.4" y="933" width="0.3" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="304.44" y="943.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (156,110,047 samples, 0.20%)</title><rect x="68.0" y="757" width="2.4" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="71.03" y="767.5" ></text>
+</g>
+<g >
+<title>_raw_spin_trylock (12,365,666 samples, 0.02%)</title><rect x="67.8" y="757" width="0.2" height="15.0" fill="rgb(222,80,19)" rx="2" ry="2" />
+<text  x="70.84" y="767.5" ></text>
+</g>
+<g >
+<title>tcp_push (204,315,190 samples, 0.26%)</title><rect x="212.1" y="709" width="3.1" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="215.09" y="719.5" ></text>
+</g>
+<g >
+<title>__perf_event_task_sched_out (13,571,618 samples, 0.02%)</title><rect x="366.7" y="773" width="0.2" height="15.0" fill="rgb(248,198,47)" rx="2" ry="2" />
+<text  x="369.68" y="783.5" ></text>
+</g>
+<g >
+<title>folio_batch_move_lru (65,988,307 samples, 0.08%)</title><rect x="20.5" y="565" width="1.0" height="15.0" fill="rgb(207,10,2)" rx="2" ry="2" />
+<text  x="23.55" y="575.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::TrackedSeed&lt;X&gt; as serde_core::de::DeserializeSeed&gt;::deserialize (808,780,295 samples, 1.03%)</title><rect x="30.1" y="965" width="12.1" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="33.06" y="975.5" ></text>
+</g>
+<g >
+<title>malloc (66,952,607 samples, 0.09%)</title><rect x="29.1" y="949" width="1.0" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="32.05" y="959.5" ></text>
+</g>
+<g >
+<title>ip_queue_xmit (93,236,790 samples, 0.12%)</title><rect x="22.7" y="693" width="1.4" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="25.72" y="703.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (13,263,167 samples, 0.02%)</title><rect x="57.5" y="901" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="60.46" y="911.5" ></text>
+</g>
+<g >
+<title>syscall (58,138,315 samples, 0.07%)</title><rect x="366.0" y="965" width="0.9" height="15.0" fill="rgb(234,136,32)" rx="2" ry="2" />
+<text  x="369.01" y="975.5" ></text>
+</g>
+<g >
+<title>tcp_sendmsg (232,225,100 samples, 0.30%)</title><rect x="211.7" y="741" width="3.5" height="15.0" fill="rgb(223,83,19)" rx="2" ry="2" />
+<text  x="214.67" y="751.5" ></text>
+</g>
+<g >
+<title>sched_clock_cpu (12,513,050 samples, 0.02%)</title><rect x="214.5" y="53" width="0.2" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="217.48" y="63.5" ></text>
+</g>
+<g >
+<title>tcp_sendmsg_locked (232,225,100 samples, 0.30%)</title><rect x="211.7" y="725" width="3.5" height="15.0" fill="rgb(215,48,11)" rx="2" ry="2" />
+<text  x="214.67" y="735.5" ></text>
+</g>
+<g >
+<title>free_unref_page_list (43,448,429 samples, 0.06%)</title><rect x="297.5" y="709" width="0.6" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="300.45" y="719.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (12,903,204 samples, 0.02%)</title><rect x="253.1" y="901" width="0.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="256.12" y="911.5" ></text>
+</g>
+<g >
+<title>__tcp_transmit_skb (204,315,190 samples, 0.26%)</title><rect x="212.1" y="661" width="3.1" height="15.0" fill="rgb(231,122,29)" rx="2" ry="2" />
+<text  x="215.09" y="671.5" ></text>
+</g>
+<g >
+<title>apparmor_file_permission (13,358,901 samples, 0.02%)</title><rect x="301.7" y="805" width="0.2" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="304.66" y="815.5" ></text>
+</g>
+<g >
+<title>lru_add_fn (26,129,544 samples, 0.03%)</title><rect x="208.3" y="773" width="0.4" height="15.0" fill="rgb(208,14,3)" rx="2" ry="2" />
+<text  x="211.28" y="783.5" ></text>
+</g>
+<g >
+<title>[unknown] (12,490,922,640 samples, 15.91%)</title><rect x="76.1" y="965" width="187.8" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="79.08" y="975.5" >[unknown]</text>
+</g>
+<g >
+<title>[libc.so.6] (12,378,202 samples, 0.02%)</title><rect x="164.7" y="917" width="0.2" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="167.68" y="927.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (533,227,110 samples, 0.68%)</title><rect x="14.7" y="709" width="8.0" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="17.71" y="719.5" ></text>
+</g>
+<g >
+<title>select_task_rq (27,630,383 samples, 0.04%)</title><rect x="214.1" y="69" width="0.4" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="217.07" y="79.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (45,170,315 samples, 0.06%)</title><rect x="364.7" y="869" width="0.7" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="367.71" y="879.5" ></text>
+</g>
+<g >
+<title>folio_add_lru (26,129,544 samples, 0.03%)</title><rect x="208.3" y="805" width="0.4" height="15.0" fill="rgb(208,17,4)" rx="2" ry="2" />
+<text  x="211.28" y="815.5" ></text>
+</g>
+<g >
+<title>skb_release_data (13,827,457 samples, 0.02%)</title><rect x="23.1" y="245" width="0.2" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="26.09" y="255.5" ></text>
+</g>
+<g >
+<title>__x64_sys_munmap (147,651,778 samples, 0.19%)</title><rect x="260.7" y="869" width="2.2" height="15.0" fill="rgb(206,7,1)" rx="2" ry="2" />
+<text  x="263.69" y="879.5" ></text>
+</g>
+<g >
+<title>process_backlog (54,226,898 samples, 0.07%)</title><rect x="23.1" y="453" width="0.8" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="26.09" y="463.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver (84,949,349 samples, 0.11%)</title><rect x="213.4" y="341" width="1.3" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="216.39" y="351.5" ></text>
+</g>
+<g >
+<title>__ip_queue_xmit (190,738,607 samples, 0.24%)</title><rect x="212.3" y="629" width="2.9" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="215.30" y="639.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (1,083,681,905 samples, 1.38%)</title><rect x="58.3" y="885" width="16.3" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="61.26" y="895.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (63,447,486 samples, 0.08%)</title><rect x="200.4" y="917" width="1.0" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="203.44" y="927.5" ></text>
+</g>
+<g >
+<title>clockevents_program_event (33,092,960 samples, 0.04%)</title><rect x="1181.9" y="853" width="0.5" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="1184.91" y="863.5" ></text>
+</g>
+<g >
+<title>rep_movs_alternative (572,536,073 samples, 0.73%)</title><rect x="14.1" y="725" width="8.6" height="15.0" fill="rgb(205,1,0)" rx="2" ry="2" />
+<text  x="17.12" y="735.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (245,477,268 samples, 0.31%)</title><rect x="211.5" y="853" width="3.7" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="214.47" y="863.5" ></text>
+</g>
+<g >
+<title>tcp_data_ready (40,143,433 samples, 0.05%)</title><rect x="214.1" y="229" width="0.6" height="15.0" fill="rgb(232,124,29)" rx="2" ry="2" />
+<text  x="217.07" y="239.5" ></text>
+</g>
+<g >
+<title>update_load_avg (33,230,685 samples, 0.04%)</title><rect x="673.2" y="789" width="0.5" height="15.0" fill="rgb(240,165,39)" rx="2" ry="2" />
+<text  x="676.15" y="799.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (13,743,646 samples, 0.02%)</title><rect x="198.5" y="789" width="0.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="201.53" y="799.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (36,251,154 samples, 0.05%)</title><rect x="56.5" y="917" width="0.5" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="59.48" y="927.5" ></text>
+</g>
+<g >
+<title>rmqueue (12,592,369 samples, 0.02%)</title><rect x="20.2" y="517" width="0.1" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="23.16" y="527.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (201,643,086 samples, 0.26%)</title><rect x="297.0" y="933" width="3.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="300.04" y="943.5" ></text>
+</g>
+<g >
+<title>neigh_hh_output (117,801,470 samples, 0.15%)</title><rect x="213.4" y="533" width="1.8" height="15.0" fill="rgb(213,37,8)" rx="2" ry="2" />
+<text  x="216.39" y="543.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (13,096,509 samples, 0.02%)</title><rect x="21.3" y="517" width="0.2" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="24.34" y="527.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (1,043,210,146 samples, 1.33%)</title><rect x="58.9" y="853" width="15.7" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="61.87" y="863.5" ></text>
+</g>
+<g >
+<title>lru_add_fn (40,120,646 samples, 0.05%)</title><rect x="20.9" y="549" width="0.6" height="15.0" fill="rgb(208,14,3)" rx="2" ry="2" />
+<text  x="23.94" y="559.5" ></text>
+</g>
+<g >
+<title>cfree (109,429,825 samples, 0.14%)</title><rect x="259.0" y="933" width="1.7" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="262.05" y="943.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (12,438,053 samples, 0.02%)</title><rect x="42.0" y="821" width="0.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="45.03" y="831.5" ></text>
+</g>
+<g >
+<title>release_pages (32,286,508 samples, 0.04%)</title><rect x="262.4" y="661" width="0.5" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="265.42" y="671.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (13,542,812 samples, 0.02%)</title><rect x="117.1" y="853" width="0.2" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="120.12" y="863.5" ></text>
+</g>
+<g >
+<title>free_unref_page_commit (14,649,417 samples, 0.02%)</title><rect x="297.7" y="693" width="0.2" height="15.0" fill="rgb(247,196,46)" rx="2" ry="2" />
+<text  x="300.67" y="703.5" ></text>
+</g>
+<g >
+<title>tcp_ack (34,408,875 samples, 0.04%)</title><rect x="213.4" y="245" width="0.5" height="15.0" fill="rgb(230,115,27)" rx="2" ry="2" />
+<text  x="216.39" y="255.5" ></text>
+</g>
+<g >
+<title>tcp_recvmsg_locked (924,979,323 samples, 1.18%)</title><rect x="10.2" y="789" width="13.9" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="13.22" y="799.5" ></text>
+</g>
+<g >
+<title>clock_gettime (13,554,742 samples, 0.02%)</title><rect x="294.5" y="949" width="0.2" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="297.55" y="959.5" ></text>
+</g>
+<g >
+<title>__dev_queue_xmit (81,037,183 samples, 0.10%)</title><rect x="22.9" y="565" width="1.2" height="15.0" fill="rgb(244,182,43)" rx="2" ry="2" />
+<text  x="25.91" y="575.5" ></text>
+</g>
+<g >
+<title>sock_write_iter (232,225,100 samples, 0.30%)</title><rect x="211.7" y="773" width="3.5" height="15.0" fill="rgb(243,178,42)" rx="2" ry="2" />
+<text  x="214.67" y="783.5" ></text>
+</g>
+<g >
+<title>pte_offset_map_nolock (13,697,421 samples, 0.02%)</title><rect x="209.5" y="837" width="0.2" height="15.0" fill="rgb(240,162,38)" rx="2" ry="2" />
+<text  x="212.47" y="847.5" ></text>
+</g>
+<g >
+<title>do_vmi_munmap (147,651,778 samples, 0.19%)</title><rect x="260.7" y="837" width="2.2" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="263.69" y="847.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (129,312,745 samples, 0.16%)</title><rect x="587.2" y="837" width="1.9" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="590.19" y="847.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (14,961,700 samples, 0.02%)</title><rect x="71.3" y="789" width="0.3" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="74.35" y="799.5" ></text>
+</g>
+<g >
+<title>__folio_throttle_swaprate (14,426,741 samples, 0.02%)</title><rect x="58.6" y="853" width="0.3" height="15.0" fill="rgb(239,160,38)" rx="2" ry="2" />
+<text  x="61.65" y="863.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::dist16 (33,202,979 samples, 0.04%)</title><rect x="615.3" y="933" width="0.5" height="15.0" fill="rgb(226,100,23)" rx="2" ry="2" />
+<text  x="618.29" y="943.5" ></text>
+</g>
+<g >
+<title>consume_stock (27,779,577 samples, 0.04%)</title><rect x="606.5" y="789" width="0.4" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="609.50" y="799.5" ></text>
+</g>
+<g >
+<title>get_page_from_freelist (66,082,291 samples, 0.08%)</title><rect x="19.4" y="533" width="0.9" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="22.35" y="543.5" ></text>
+</g>
+<g >
+<title>update_process_times (13,004,622 samples, 0.02%)</title><rect x="163.3" y="821" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="166.31" y="831.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (32,660,172 samples, 0.04%)</title><rect x="618.4" y="917" width="0.5" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="621.42" y="927.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (13,542,812 samples, 0.02%)</title><rect x="117.1" y="789" width="0.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="120.12" y="799.5" ></text>
+</g>
+<g >
+<title>tick_program_event (33,092,960 samples, 0.04%)</title><rect x="1181.9" y="869" width="0.5" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="1184.91" y="879.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (570,383,229 samples, 0.73%)</title><rect x="201.9" y="933" width="8.6" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="204.92" y="943.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (35,213,739 samples, 0.04%)</title><rect x="618.9" y="837" width="0.5" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="621.91" y="847.5" ></text>
+</g>
+<g >
+<title>__napi_poll (66,246,795 samples, 0.08%)</title><rect x="22.9" y="469" width="1.0" height="15.0" fill="rgb(247,195,46)" rx="2" ry="2" />
+<text  x="25.91" y="479.5" ></text>
+</g>
+<g >
+<title>__napi_poll (84,949,349 samples, 0.11%)</title><rect x="213.4" y="421" width="1.3" height="15.0" fill="rgb(247,195,46)" rx="2" ry="2" />
+<text  x="216.39" y="431.5" ></text>
+</g>
+<g >
+<title>serde_json::de::Deserializer&lt;R&gt;::end_seq (12,469,372 samples, 0.02%)</title><rect x="303.2" y="965" width="0.2" height="15.0" fill="rgb(220,72,17)" rx="2" ry="2" />
+<text  x="306.23" y="975.5" ></text>
+</g>
+<g >
+<title>__lruvec_stat_mod_folio (12,840,329 samples, 0.02%)</title><rect x="15.7" y="597" width="0.2" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="18.67" y="607.5" ></text>
+</g>
+<g >
+<title>up_read (14,175,184 samples, 0.02%)</title><rect x="210.1" y="885" width="0.2" height="15.0" fill="rgb(209,18,4)" rx="2" ry="2" />
+<text  x="213.09" y="895.5" ></text>
+</g>
+<g >
+<title>simple_copy_to_iter (831,742,533 samples, 1.06%)</title><rect x="10.2" y="741" width="12.5" height="15.0" fill="rgb(228,110,26)" rx="2" ry="2" />
+<text  x="13.22" y="751.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (8,714,484 samples, 0.01%)</title><rect x="235.2" y="885" width="0.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="238.22" y="895.5" ></text>
+</g>
+<g >
+<title>find_vma (28,774,612 samples, 0.04%)</title><rect x="22.1" y="645" width="0.4" height="15.0" fill="rgb(213,37,8)" rx="2" ry="2" />
+<text  x="25.11" y="655.5" ></text>
+</g>
+<g >
+<title>__x64_sys_recvfrom (937,567,640 samples, 1.19%)</title><rect x="10.2" y="869" width="14.1" height="15.0" fill="rgb(224,88,21)" rx="2" ry="2" />
+<text  x="13.22" y="879.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (25,491,489 samples, 0.03%)</title><rect x="215.6" y="885" width="0.4" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="218.57" y="895.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (25,980,662 samples, 0.03%)</title><rect x="198.5" y="901" width="0.4" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="201.53" y="911.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (147,350,972 samples, 0.19%)</title><rect x="1179.7" y="805" width="2.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="1182.69" y="815.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (227,737,828 samples, 0.29%)</title><rect x="1179.0" y="917" width="3.4" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="1181.98" y="927.5" ></text>
+</g>
+<g >
+<title>futex_wait_queue (44,177,212 samples, 0.06%)</title><rect x="366.2" y="837" width="0.7" height="15.0" fill="rgb(225,92,22)" rx="2" ry="2" />
+<text  x="369.22" y="847.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (25,980,662 samples, 0.03%)</title><rect x="198.5" y="885" width="0.4" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="201.53" y="895.5" ></text>
+</g>
+<g >
+<title>unmap_page_range (32,660,172 samples, 0.04%)</title><rect x="618.4" y="757" width="0.5" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="621.42" y="767.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (67,137,548 samples, 0.09%)</title><rect x="612.7" y="789" width="1.0" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="615.74" y="799.5" ></text>
+</g>
+<g >
+<title>access_error (11,696,430 samples, 0.01%)</title><rect x="14.9" y="677" width="0.2" height="15.0" fill="rgb(227,102,24)" rx="2" ry="2" />
+<text  x="17.90" y="687.5" ></text>
+</g>
+<g >
+<title>x86_pmu_enable (17,385,467 samples, 0.02%)</title><rect x="365.1" y="773" width="0.3" height="15.0" fill="rgb(244,179,43)" rx="2" ry="2" />
+<text  x="368.13" y="783.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::Deserializer&lt;D&gt; as serde_core::de::Deserializer&gt;::deserialize_struct (63,805,434 samples, 0.08%)</title><rect x="164.9" y="949" width="0.9" height="15.0" fill="rgb(243,175,42)" rx="2" ry="2" />
+<text  x="167.86" y="959.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (269,482,871 samples, 0.34%)</title><rect x="67.1" y="821" width="4.1" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="70.11" y="831.5" ></text>
+</g>
+<g >
+<title>alloc_pages_mpol (175,345,797 samples, 0.22%)</title><rect x="609.3" y="789" width="2.7" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="612.32" y="799.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (33,230,685 samples, 0.04%)</title><rect x="673.2" y="949" width="0.5" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="676.15" y="959.5" ></text>
+</g>
+<g >
+<title>get_page_from_freelist (38,532,934 samples, 0.05%)</title><rect x="207.5" y="757" width="0.6" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="210.49" y="767.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (12,438,053 samples, 0.02%)</title><rect x="42.0" y="949" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="45.03" y="959.5" ></text>
+</g>
+<g >
+<title>__rmqueue_pcplist (12,592,369 samples, 0.02%)</title><rect x="20.2" y="501" width="0.1" height="15.0" fill="rgb(230,118,28)" rx="2" ry="2" />
+<text  x="23.16" y="511.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (304,968,865 samples, 0.39%)</title><rect x="204.9" y="837" width="4.6" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="207.89" y="847.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (11,638,691 samples, 0.01%)</title><rect x="294.2" y="821" width="0.1" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="297.17" y="831.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (12,438,053 samples, 0.02%)</title><rect x="42.0" y="869" width="0.2" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="45.03" y="879.5" ></text>
+</g>
+<g >
+<title>__count_memcg_events (12,306,150 samples, 0.02%)</title><rect x="205.7" y="789" width="0.2" height="15.0" fill="rgb(250,211,50)" rx="2" ry="2" />
+<text  x="208.67" y="799.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (147,350,972 samples, 0.19%)</title><rect x="1179.7" y="789" width="2.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="1182.69" y="799.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (13,347,687 samples, 0.02%)</title><rect x="302.8" y="853" width="0.2" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="305.82" y="863.5" ></text>
+</g>
+<g >
+<title>futex_wait (44,177,212 samples, 0.06%)</title><rect x="366.2" y="869" width="0.7" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="369.22" y="879.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (180,376,312 samples, 0.23%)</title><rect x="1179.2" y="837" width="2.7" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="1182.20" y="847.5" ></text>
+</g>
+<g >
+<title>schedule (44,177,212 samples, 0.06%)</title><rect x="366.2" y="821" width="0.7" height="15.0" fill="rgb(254,229,54)" rx="2" ry="2" />
+<text  x="369.22" y="831.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (140,344,453 samples, 0.18%)</title><rect x="609.8" y="741" width="2.2" height="15.0" fill="rgb(229,113,27)" rx="2" ry="2" />
+<text  x="612.85" y="751.5" ></text>
+</g>
+<g >
+<title>zap_pte_range (73,151,372 samples, 0.09%)</title><rect x="299.0" y="725" width="1.1" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="301.97" y="735.5" ></text>
+</g>
+<g >
+<title>__munmap (147,651,778 samples, 0.19%)</title><rect x="260.7" y="933" width="2.2" height="15.0" fill="rgb(211,29,7)" rx="2" ry="2" />
+<text  x="263.69" y="943.5" ></text>
+</g>
+<g >
+<title>_RNvCsj3IbkTTFM3W_7___rustc13___rdl_realloc (25,154,091 samples, 0.03%)</title><rect x="279.5" y="949" width="0.4" height="15.0" fill="rgb(209,21,5)" rx="2" ry="2" />
+<text  x="282.50" y="959.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (12,080,814 samples, 0.02%)</title><rect x="21.5" y="565" width="0.2" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="24.54" y="575.5" ></text>
+</g>
+<g >
+<title>malloc (27,049,947 samples, 0.03%)</title><rect x="279.9" y="949" width="0.4" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="282.87" y="959.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (35,213,739 samples, 0.04%)</title><rect x="618.9" y="901" width="0.5" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="621.91" y="911.5" ></text>
+</g>
+<g >
+<title>update_process_times (13,347,687 samples, 0.02%)</title><rect x="302.8" y="837" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="305.82" y="847.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (11,638,691 samples, 0.01%)</title><rect x="294.2" y="885" width="0.1" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="297.17" y="895.5" ></text>
+</g>
+<g >
+<title>run_rebalance_domains (13,107,249 samples, 0.02%)</title><rect x="294.3" y="885" width="0.2" height="15.0" fill="rgb(232,126,30)" rx="2" ry="2" />
+<text  x="297.35" y="895.5" ></text>
+</g>
+<g >
+<title>__lruvec_stat_mod_folio (32,660,172 samples, 0.04%)</title><rect x="618.4" y="693" width="0.5" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="621.42" y="703.5" ></text>
+</g>
+<g >
+<title>[unknown] (33,202,979 samples, 0.04%)</title><rect x="615.3" y="949" width="0.5" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="618.29" y="959.5" ></text>
+</g>
+<g >
+<title>update_process_times (180,376,312 samples, 0.23%)</title><rect x="1179.2" y="821" width="2.7" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="1182.20" y="831.5" ></text>
+</g>
+<g >
+<title>[unknown] (12,957,667 samples, 0.02%)</title><rect x="258.5" y="933" width="0.2" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="261.47" y="943.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (201,643,086 samples, 0.26%)</title><rect x="297.0" y="869" width="3.1" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="300.04" y="879.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (13,347,687 samples, 0.02%)</title><rect x="302.8" y="821" width="0.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="305.82" y="831.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (175,345,797 samples, 0.22%)</title><rect x="609.3" y="773" width="2.7" height="15.0" fill="rgb(233,129,30)" rx="2" ry="2" />
+<text  x="612.32" y="783.5" ></text>
+</g>
+<g >
+<title>alloc_pages_mpol (11,638,691 samples, 0.01%)</title><rect x="294.2" y="773" width="0.1" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="297.17" y="783.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (32,660,172 samples, 0.04%)</title><rect x="618.4" y="901" width="0.5" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="621.42" y="911.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (14,309,150 samples, 0.02%)</title><rect x="301.4" y="917" width="0.3" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="304.44" y="927.5" ></text>
+</g>
+<g >
+<title>unmap_page_range (147,651,778 samples, 0.19%)</title><rect x="260.7" y="757" width="2.2" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="263.69" y="767.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (44,177,212 samples, 0.06%)</title><rect x="366.2" y="917" width="0.7" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="369.22" y="927.5" ></text>
+</g>
+<g >
+<title>sync_regs (52,450,670 samples, 0.07%)</title><rect x="210.5" y="933" width="0.8" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="213.49" y="943.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (26,065,092 samples, 0.03%)</title><rect x="23.1" y="309" width="0.4" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="26.09" y="319.5" ></text>
+</g>
+<g >
+<title>aa_inet_msg_perm (12,588,317 samples, 0.02%)</title><rect x="24.1" y="789" width="0.2" height="15.0" fill="rgb(249,205,49)" rx="2" ry="2" />
+<text  x="27.13" y="799.5" ></text>
+</g>
+<g >
+<title>malloc (13,629,107 samples, 0.02%)</title><rect x="294.7" y="949" width="0.3" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="297.75" y="959.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (13,358,901 samples, 0.02%)</title><rect x="301.7" y="917" width="0.2" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="304.66" y="927.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (11,638,691 samples, 0.01%)</title><rect x="294.2" y="917" width="0.1" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="297.17" y="927.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (71,422,047 samples, 0.09%)</title><rect x="364.7" y="901" width="1.1" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="367.71" y="911.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (13,542,812 samples, 0.02%)</title><rect x="117.1" y="869" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="120.12" y="879.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (13,347,687 samples, 0.02%)</title><rect x="302.8" y="933" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="305.82" y="943.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;mio::net::tcp::stream::TcpStream as std::io::Write&gt;::write_vectored (258,345,624 samples, 0.33%)</title><rect x="211.3" y="933" width="3.9" height="15.0" fill="rgb(238,152,36)" rx="2" ry="2" />
+<text  x="214.28" y="943.5" ></text>
+</g>
+<g >
+<title>unmap_page_range (102,890,670 samples, 0.13%)</title><rect x="298.5" y="757" width="1.6" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="301.53" y="767.5" ></text>
+</g>
+<g >
+<title>handle_pte_fault (1,057,636,887 samples, 1.35%)</title><rect x="58.6" y="869" width="16.0" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="61.65" y="879.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (13,743,646 samples, 0.02%)</title><rect x="198.5" y="773" width="0.2" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="201.53" y="783.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (147,350,972 samples, 0.19%)</title><rect x="1179.7" y="773" width="2.2" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="1182.69" y="783.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (886,073,079 samples, 1.13%)</title><rect x="601.0" y="837" width="13.3" height="15.0" fill="rgb(238,155,37)" rx="2" ry="2" />
+<text  x="603.96" y="847.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (36,533,250 samples, 0.05%)</title><rect x="261.9" y="693" width="0.5" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="264.88" y="703.5" ></text>
+</g>
+<g >
+<title>__tcp_push_pending_frames (204,315,190 samples, 0.26%)</title><rect x="212.1" y="693" width="3.1" height="15.0" fill="rgb(230,117,28)" rx="2" ry="2" />
+<text  x="215.09" y="703.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (33,230,685 samples, 0.04%)</title><rect x="673.2" y="933" width="0.5" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="676.15" y="943.5" ></text>
+</g>
+<g >
+<title>down_read_trylock (13,072,153 samples, 0.02%)</title><rect x="57.7" y="901" width="0.2" height="15.0" fill="rgb(219,66,15)" rx="2" ry="2" />
+<text  x="60.66" y="911.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (129,312,745 samples, 0.16%)</title><rect x="587.2" y="853" width="1.9" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="590.19" y="863.5" ></text>
+</g>
+<g >
+<title>__ip_finish_output (81,037,183 samples, 0.10%)</title><rect x="22.9" y="613" width="1.2" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="25.91" y="623.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (35,213,739 samples, 0.04%)</title><rect x="618.9" y="869" width="0.5" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="621.91" y="879.5" ></text>
+</g>
+<g >
+<title>realloc (49,202,274 samples, 0.06%)</title><rect x="302.3" y="965" width="0.7" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="305.28" y="975.5" ></text>
+</g>
+<g >
+<title>alloc_pages_mpol (126,657,929 samples, 0.16%)</title><rect x="18.6" y="565" width="1.9" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="21.64" y="575.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (921,306,387 samples, 1.17%)</title><rect x="600.4" y="869" width="13.9" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="603.43" y="879.5" ></text>
+</g>
+<g >
+<title>bytes::bytes_mut::BytesMut::reserve_inner (25,491,489 samples, 0.03%)</title><rect x="215.6" y="933" width="0.4" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="218.57" y="943.5" ></text>
+</g>
+<g >
+<title>recv (952,142,385 samples, 1.21%)</title><rect x="10.0" y="933" width="14.3" height="15.0" fill="rgb(222,82,19)" rx="2" ry="2" />
+<text  x="13.00" y="943.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (13,004,622 samples, 0.02%)</title><rect x="163.3" y="837" width="0.2" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="166.31" y="847.5" ></text>
+</g>
+<g >
+<title>ep_autoremove_wake_function (40,143,433 samples, 0.05%)</title><rect x="214.1" y="117" width="0.6" height="15.0" fill="rgb(213,40,9)" rx="2" ry="2" />
+<text  x="217.07" y="127.5" ></text>
+</g>
+<g >
+<title>lru_gen_del_folio.constprop.0 (28,046,575 samples, 0.04%)</title><rect x="298.1" y="709" width="0.4" height="15.0" fill="rgb(224,91,21)" rx="2" ry="2" />
+<text  x="301.11" y="719.5" ></text>
+</g>
+<g >
+<title>std::time::Instant::now (14,955,603 samples, 0.02%)</title><rect x="365.8" y="965" width="0.2" height="15.0" fill="rgb(235,141,33)" rx="2" ry="2" />
+<text  x="368.79" y="975.5" ></text>
+</g>
+<g >
+<title>__munmap (32,660,172 samples, 0.04%)</title><rect x="618.4" y="933" width="0.5" height="15.0" fill="rgb(211,29,7)" rx="2" ry="2" />
+<text  x="621.42" y="943.5" ></text>
+</g>
+<g >
+<title>folio_add_new_anon_rmap (85,847,404 samples, 0.11%)</title><rect x="72.5" y="837" width="1.3" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="75.53" y="847.5" ></text>
+</g>
+<g >
+<title>serde_json::de::Deserializer&lt;R&gt;::parse_decimal (297,333,613 samples, 0.38%)</title><rect x="254.0" y="949" width="4.5" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="257.00" y="959.5" ></text>
+</g>
+<g >
+<title>__sk_mem_reduce_allocated (12,237,635 samples, 0.02%)</title><rect x="23.3" y="245" width="0.2" height="15.0" fill="rgb(214,44,10)" rx="2" ry="2" />
+<text  x="26.30" y="255.5" ></text>
+</g>
+<g >
+<title>ip_finish_output (93,236,790 samples, 0.12%)</title><rect x="22.7" y="629" width="1.4" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="25.72" y="639.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (13,855,627 samples, 0.02%)</title><rect x="297.2" y="677" width="0.3" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="300.24" y="687.5" ></text>
+</g>
+<g >
+<title>__raw_spin_lock_irqsave (12,453,170 samples, 0.02%)</title><rect x="365.4" y="869" width="0.2" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="368.39" y="879.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (8,714,484 samples, 0.01%)</title><rect x="235.2" y="917" width="0.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="238.22" y="927.5" ></text>
+</g>
+<g >
+<title>lru_gen_add_folio (51,856,854 samples, 0.07%)</title><rect x="612.0" y="757" width="0.7" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="614.96" y="767.5" ></text>
+</g>
+<g >
+<title>__mod_memcg_lruvec_state (12,080,814 samples, 0.02%)</title><rect x="21.5" y="549" width="0.2" height="15.0" fill="rgb(247,195,46)" rx="2" ry="2" />
+<text  x="24.54" y="559.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (45,170,315 samples, 0.06%)</title><rect x="364.7" y="805" width="0.7" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="367.71" y="815.5" ></text>
+</g>
+<g >
+<title>begin_current_label_crit_section (12,588,317 samples, 0.02%)</title><rect x="24.1" y="773" width="0.2" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="27.13" y="783.5" ></text>
+</g>
+<g >
+<title>neigh_hh_output (81,037,183 samples, 0.10%)</title><rect x="22.9" y="581" width="1.2" height="15.0" fill="rgb(213,37,8)" rx="2" ry="2" />
+<text  x="25.91" y="591.5" ></text>
+</g>
+<g >
+<title>__next_zones_zonelist (26,447,436 samples, 0.03%)</title><rect x="207.1" y="757" width="0.4" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="210.09" y="767.5" ></text>
+</g>
+<g >
+<title>tlb_batch_pages_flush (98,752,416 samples, 0.13%)</title><rect x="297.0" y="757" width="1.5" height="15.0" fill="rgb(234,133,32)" rx="2" ry="2" />
+<text  x="300.04" y="767.5" ></text>
+</g>
+<g >
+<title>_RNvCsj3IbkTTFM3W_7___rustc13___rdl_realloc (13,581,516 samples, 0.02%)</title><rect x="264.1" y="965" width="0.2" height="15.0" fill="rgb(209,21,5)" rx="2" ry="2" />
+<text  x="267.06" y="975.5" ></text>
+</g>
+<g >
+<title>folio_prep_large_rmappable (14,054,415 samples, 0.02%)</title><rect x="18.2" y="581" width="0.2" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="21.23" y="591.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (12,019,897 samples, 0.02%)</title><rect x="22.9" y="453" width="0.2" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="25.91" y="463.5" ></text>
+</g>
+<g >
+<title>sync_regs (78,402,667 samples, 0.10%)</title><rect x="74.9" y="949" width="1.2" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="77.91" y="959.5" ></text>
+</g>
+<g >
+<title>ep_poll_callback (40,143,433 samples, 0.05%)</title><rect x="214.1" y="165" width="0.6" height="15.0" fill="rgb(222,80,19)" rx="2" ry="2" />
+<text  x="217.07" y="175.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (44,177,212 samples, 0.06%)</title><rect x="366.2" y="933" width="0.7" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="369.22" y="943.5" ></text>
+</g>
+<g >
+<title>unmap_single_vma (147,651,778 samples, 0.19%)</title><rect x="260.7" y="773" width="2.2" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="263.69" y="783.5" ></text>
+</g>
+<g >
+<title>dequeue_task (30,605,594 samples, 0.04%)</title><rect x="366.2" y="789" width="0.5" height="15.0" fill="rgb(244,183,43)" rx="2" ry="2" />
+<text  x="369.22" y="799.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (63,841,067 samples, 0.08%)</title><rect x="65.9" y="821" width="1.0" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="68.94" y="831.5" ></text>
+</g>
+<g >
+<title>folio_add_new_anon_rmap (12,080,814 samples, 0.02%)</title><rect x="21.5" y="597" width="0.2" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="24.54" y="607.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (13,358,901 samples, 0.02%)</title><rect x="301.7" y="885" width="0.2" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="304.66" y="895.5" ></text>
+</g>
+<g >
+<title>&lt;serde_json::de::MapAccess&lt;R&gt; as serde_core::de::MapAccess&gt;::next_value_seed (38,763,605 samples, 0.05%)</title><rect x="128.4" y="949" width="0.5" height="15.0" fill="rgb(219,67,16)" rx="2" ry="2" />
+<text  x="131.37" y="959.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (36,399,203 samples, 0.05%)</title><rect x="73.3" y="805" width="0.5" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="76.28" y="815.5" ></text>
+</g>
+<g >
+<title>switch_fpu_return (14,309,150 samples, 0.02%)</title><rect x="301.4" y="869" width="0.3" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="304.44" y="879.5" ></text>
+</g>
+<g >
+<title>lock_vma_under_rcu (27,727,968 samples, 0.04%)</title><rect x="209.7" y="885" width="0.4" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="212.68" y="895.5" ></text>
+</g>
+<g >
+<title>rb_erase (34,408,875 samples, 0.04%)</title><rect x="213.4" y="229" width="0.5" height="15.0" fill="rgb(219,66,15)" rx="2" ry="2" />
+<text  x="216.39" y="239.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (467,673,887 samples, 0.60%)</title><rect x="15.1" y="661" width="7.0" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="18.08" y="671.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (85,383,056 samples, 0.11%)</title><rect x="259.4" y="917" width="1.3" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="262.41" y="927.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (13,263,167 samples, 0.02%)</title><rect x="57.5" y="853" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="60.46" y="863.5" ></text>
+</g>
+<g >
+<title>cgroup_rstat_updated (22,316,455 samples, 0.03%)</title><rect x="65.1" y="789" width="0.3" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="68.06" y="799.5" ></text>
+</g>
+<g >
+<title>malloc (25,491,489 samples, 0.03%)</title><rect x="215.6" y="917" width="0.4" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="218.57" y="927.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (25,491,489 samples, 0.03%)</title><rect x="215.6" y="853" width="0.4" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="218.57" y="863.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (331,682,363 samples, 0.42%)</title><rect x="204.7" y="869" width="5.0" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="207.69" y="879.5" ></text>
+</g>
+<g >
+<title>__ip_local_out (28,145,293 samples, 0.04%)</title><rect x="212.5" y="597" width="0.4" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="215.48" y="607.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (8,714,484 samples, 0.01%)</title><rect x="235.2" y="901" width="0.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="238.22" y="911.5" ></text>
+</g>
+<g >
+<title>try_to_wake_up (40,143,433 samples, 0.05%)</title><rect x="214.1" y="85" width="0.6" height="15.0" fill="rgb(220,70,16)" rx="2" ry="2" />
+<text  x="217.07" y="95.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::scan_block (64,115,244 samples, 0.08%)</title><rect x="262.9" y="949" width="1.0" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="265.91" y="959.5" ></text>
+</g>
+<g >
+<title>_ZN10serde_json2de21Deserializer$LT$R$GT$13parse_integer17hb0f9c32833120b17E.llvm.2615225658284152995 (1,252,887,005 samples, 1.60%)</title><rect x="216.0" y="949" width="18.8" height="15.0" fill="rgb(229,110,26)" rx="2" ry="2" />
+<text  x="218.96" y="959.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (117,801,470 samples, 0.15%)</title><rect x="213.4" y="453" width="1.8" height="15.0" fill="rgb(238,156,37)" rx="2" ry="2" />
+<text  x="216.39" y="463.5" ></text>
+</g>
+<g >
+<title>tcp_data_queue (50,540,474 samples, 0.06%)</title><rect x="213.9" y="245" width="0.8" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="216.91" y="255.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (117,801,470 samples, 0.15%)</title><rect x="213.4" y="501" width="1.8" height="15.0" fill="rgb(237,147,35)" rx="2" ry="2" />
+<text  x="216.39" y="511.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (35,161,836 samples, 0.04%)</title><rect x="602.0" y="805" width="0.5" height="15.0" fill="rgb(253,224,53)" rx="2" ry="2" />
+<text  x="605.02" y="815.5" ></text>
+</g>
+<g >
+<title>update_process_times (12,438,053 samples, 0.02%)</title><rect x="42.0" y="837" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="45.03" y="847.5" ></text>
+</g>
+<g >
+<title>unmap_region (32,660,172 samples, 0.04%)</title><rect x="618.4" y="805" width="0.5" height="15.0" fill="rgb(219,64,15)" rx="2" ry="2" />
+<text  x="621.42" y="815.5" ></text>
+</g>
+<g >
+<title>get_page_from_freelist (140,344,453 samples, 0.18%)</title><rect x="609.8" y="757" width="2.2" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="612.85" y="767.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (129,725,651 samples, 0.17%)</title><rect x="15.9" y="597" width="1.9" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="18.86" y="607.5" ></text>
+</g>
+<g >
+<title>rmqueue (51,973,507 samples, 0.07%)</title><rect x="70.4" y="757" width="0.8" height="15.0" fill="rgb(226,98,23)" rx="2" ry="2" />
+<text  x="73.38" y="767.5" ></text>
+</g>
+<g >
+<title>hyper::proto::h1::dispatch::Dispatcher&lt;D,Bs,I,T&gt;::poll_catch (13,898,104 samples, 0.02%)</title><rect x="253.8" y="949" width="0.2" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="256.79" y="959.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (13,004,622 samples, 0.02%)</title><rect x="163.3" y="789" width="0.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="166.31" y="799.5" ></text>
+</g>
+<g >
+<title>alloc_anon_folio (300,178,673 samples, 0.38%)</title><rect x="607.4" y="821" width="4.6" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="610.45" y="831.5" ></text>
+</g>
+<g >
+<title>consume_stock (13,404,764 samples, 0.02%)</title><rect x="66.7" y="805" width="0.2" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="69.70" y="815.5" ></text>
+</g>
+<g >
+<title>ipv4_conntrack_local (28,145,293 samples, 0.04%)</title><rect x="212.5" y="565" width="0.4" height="15.0" fill="rgb(236,146,34)" rx="2" ry="2" />
+<text  x="215.48" y="575.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (13,263,167 samples, 0.02%)</title><rect x="57.5" y="773" width="0.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="60.46" y="783.5" ></text>
+</g>
+<g >
+<title>__sk_mem_reclaim (12,237,635 samples, 0.02%)</title><rect x="23.3" y="261" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="26.30" y="271.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (71,422,047 samples, 0.09%)</title><rect x="364.7" y="917" width="1.1" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="367.71" y="927.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (496,448,499 samples, 0.63%)</title><rect x="15.1" y="677" width="7.4" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="18.08" y="687.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (12,438,053 samples, 0.02%)</title><rect x="42.0" y="853" width="0.2" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="45.03" y="863.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (414,210,327 samples, 0.53%)</title><rect x="204.1" y="901" width="6.2" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="207.08" y="911.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (13,542,812 samples, 0.02%)</title><rect x="117.1" y="885" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="120.12" y="895.5" ></text>
+</g>
+<g >
+<title>parking_lot::condvar::Condvar::wait_until_internal (27,920,886 samples, 0.04%)</title><rect x="301.9" y="965" width="0.4" height="15.0" fill="rgb(231,122,29)" rx="2" ry="2" />
+<text  x="304.86" y="975.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (11,638,691 samples, 0.01%)</title><rect x="294.2" y="901" width="0.1" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="297.17" y="911.5" ></text>
+</g>
+<g >
+<title>get_l4proto (14,424,668 samples, 0.02%)</title><rect x="212.5" y="533" width="0.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="215.48" y="543.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (426,403,727 samples, 0.54%)</title><rect x="204.1" y="917" width="6.4" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="207.08" y="927.5" ></text>
+</g>
+<g >
+<title>__lruvec_stat_mod_folio (26,389,896 samples, 0.03%)</title><rect x="208.7" y="805" width="0.4" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="211.67" y="815.5" ></text>
+</g>
+<g >
+<title>up_read (31,847,964 samples, 0.04%)</title><rect x="614.3" y="885" width="0.5" height="15.0" fill="rgb(209,18,4)" rx="2" ry="2" />
+<text  x="617.28" y="895.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (66,246,795 samples, 0.08%)</title><rect x="22.9" y="549" width="1.0" height="15.0" fill="rgb(237,147,35)" rx="2" ry="2" />
+<text  x="25.91" y="559.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_f32 (2,743,176,028 samples, 3.50%)</title><rect x="76.1" y="949" width="41.2" height="15.0" fill="rgb(241,169,40)" rx="2" ry="2" />
+<text  x="79.08" y="959.5" >&lt;&amp;m..</text>
+</g>
+<g >
+<title>__mem_cgroup_charge (361,226,565 samples, 0.46%)</title><rect x="601.5" y="821" width="5.4" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="604.49" y="831.5" ></text>
+</g>
+<g >
+<title>mas_walk (23,634,354 samples, 0.03%)</title><rect x="74.6" y="885" width="0.3" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="77.55" y="895.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (119,079,007 samples, 0.15%)</title><rect x="204.9" y="821" width="1.8" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="207.89" y="831.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::CaptureKey&lt;X&gt; as serde_core::de::DeserializeSeed&gt;::deserialize (13,284,975 samples, 0.02%)</title><rect x="163.9" y="949" width="0.2" height="15.0" fill="rgb(236,143,34)" rx="2" ry="2" />
+<text  x="166.89" y="959.5" ></text>
+</g>
+<g >
+<title>lru_add_fn (63,796,894 samples, 0.08%)</title><rect x="71.6" y="789" width="0.9" height="15.0" fill="rgb(208,14,3)" rx="2" ry="2" />
+<text  x="74.57" y="799.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (33,202,979 samples, 0.04%)</title><rect x="615.3" y="917" width="0.5" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="618.29" y="927.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (131,032,902 samples, 0.17%)</title><rect x="604.9" y="805" width="2.0" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="607.95" y="815.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (1,189,094,979 samples, 1.51%)</title><rect x="57.0" y="917" width="17.9" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="60.03" y="927.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (13,004,622 samples, 0.02%)</title><rect x="163.3" y="901" width="0.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="166.31" y="911.5" ></text>
+</g>
+<g >
+<title>zap_pmd_range.isra.0 (102,890,670 samples, 0.13%)</title><rect x="298.5" y="741" width="1.6" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="301.53" y="751.5" ></text>
+</g>
+<g >
+<title>zap_page_range_single (201,643,086 samples, 0.26%)</title><rect x="297.0" y="789" width="3.1" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="300.04" y="799.5" ></text>
+</g>
+<g >
+<title>cfree (164,316,119 samples, 0.21%)</title><rect x="198.9" y="933" width="2.5" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="201.92" y="943.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Read&gt;::read (952,142,385 samples, 1.21%)</title><rect x="10.0" y="949" width="14.3" height="15.0" fill="rgb(241,169,40)" rx="2" ry="2" />
+<text  x="13.00" y="959.5" ></text>
+</g>
+<g >
+<title>vfs_write (13,358,901 samples, 0.02%)</title><rect x="301.7" y="837" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="304.66" y="847.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (12,699,801 samples, 0.02%)</title><rect x="204.1" y="885" width="0.2" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="207.08" y="895.5" ></text>
+</g>
+<g >
+<title>post_alloc_hook (12,043,972 samples, 0.02%)</title><rect x="207.9" y="741" width="0.2" height="15.0" fill="rgb(227,104,24)" rx="2" ry="2" />
+<text  x="210.89" y="751.5" ></text>
+</g>
+<g >
+<title>lru_gen_add_folio (13,096,509 samples, 0.02%)</title><rect x="21.3" y="533" width="0.2" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="24.34" y="543.5" ></text>
+</g>
+<g >
+<title>tokio::io::poll_evented::PollEvented&lt;E&gt;::poll_read (12,957,667 samples, 0.02%)</title><rect x="258.5" y="901" width="0.2" height="15.0" fill="rgb(249,206,49)" rx="2" ry="2" />
+<text  x="261.47" y="911.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (12,438,053 samples, 0.02%)</title><rect x="42.0" y="933" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="45.03" y="943.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (13,542,812 samples, 0.02%)</title><rect x="117.1" y="773" width="0.2" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="120.12" y="783.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (32,660,172 samples, 0.04%)</title><rect x="618.4" y="885" width="0.5" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="621.42" y="895.5" ></text>
+</g>
+<g >
+<title>http::header::map::hash_elem_using (24,486,571 samples, 0.03%)</title><rect x="300.7" y="965" width="0.3" height="15.0" fill="rgb(231,121,28)" rx="2" ry="2" />
+<text  x="303.66" y="975.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb (84,949,349 samples, 0.11%)</title><rect x="213.4" y="389" width="1.3" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="216.39" y="399.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (227,737,828 samples, 0.29%)</title><rect x="1179.0" y="885" width="3.4" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="1181.98" y="895.5" ></text>
+</g>
+<g >
+<title>write (13,358,901 samples, 0.02%)</title><rect x="301.7" y="933" width="0.2" height="15.0" fill="rgb(228,107,25)" rx="2" ry="2" />
+<text  x="304.66" y="943.5" ></text>
+</g>
+<g >
+<title>ip_output (93,236,790 samples, 0.12%)</title><rect x="22.7" y="645" width="1.4" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="25.72" y="655.5" ></text>
+</g>
+<g >
+<title>lock_mm_and_find_vma (28,774,612 samples, 0.04%)</title><rect x="22.1" y="661" width="0.4" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="25.11" y="671.5" ></text>
+</g>
+<g >
+<title>native_write_msr (17,385,467 samples, 0.02%)</title><rect x="365.1" y="741" width="0.3" height="15.0" fill="rgb(237,151,36)" rx="2" ry="2" />
+<text  x="368.13" y="751.5" ></text>
+</g>
+<g >
+<title>__skb_datagram_iter (831,742,533 samples, 1.06%)</title><rect x="10.2" y="757" width="12.5" height="15.0" fill="rgb(244,179,42)" rx="2" ry="2" />
+<text  x="13.22" y="767.5" ></text>
+</g>
+<g >
+<title>__mod_node_page_state (36,399,203 samples, 0.05%)</title><rect x="73.3" y="789" width="0.5" height="15.0" fill="rgb(213,38,9)" rx="2" ry="2" />
+<text  x="76.28" y="799.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (34,391,129 samples, 0.04%)</title><rect x="1186.0" y="933" width="0.6" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="1189.04" y="943.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (25,980,662 samples, 0.03%)</title><rect x="198.5" y="869" width="0.4" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="201.53" y="879.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (33,510,282 samples, 0.04%)</title><rect x="72.0" y="757" width="0.5" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="75.03" y="767.5" ></text>
+</g>
+<g >
+<title>zap_pte_range (32,660,172 samples, 0.04%)</title><rect x="618.4" y="725" width="0.5" height="15.0" fill="rgb(231,120,28)" rx="2" ry="2" />
+<text  x="621.42" y="735.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (13,358,901 samples, 0.02%)</title><rect x="301.7" y="901" width="0.2" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="304.66" y="911.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (345,588,777 samples, 0.44%)</title><rect x="204.5" y="885" width="5.2" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="207.48" y="895.5" ></text>
+</g>
+<g >
+<title>__x64_sys_writev (12,868,356 samples, 0.02%)</title><rect x="211.3" y="853" width="0.2" height="15.0" fill="rgb(233,133,31)" rx="2" ry="2" />
+<text  x="214.28" y="863.5" ></text>
+</g>
+<g >
+<title>&lt;serde_json::de::SeqAccess&lt;R&gt; as serde_core::de::SeqAccess&gt;::next_element_seed (2,298,495,435 samples, 2.93%)</title><rect x="128.9" y="949" width="34.6" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="131.95" y="959.5" >&lt;s..</text>
+</g>
+<g >
+<title>handle_mm_fault (13,546,646 samples, 0.02%)</title><rect x="302.1" y="901" width="0.2" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="305.08" y="911.5" ></text>
+</g>
+<g >
+<title>__x64_sys_munmap (32,660,172 samples, 0.04%)</title><rect x="618.4" y="869" width="0.5" height="15.0" fill="rgb(206,7,1)" rx="2" ry="2" />
+<text  x="621.42" y="879.5" ></text>
+</g>
+<g >
+<title>do_iter_readv_writev (232,225,100 samples, 0.30%)</title><rect x="211.7" y="789" width="3.5" height="15.0" fill="rgb(221,76,18)" rx="2" ry="2" />
+<text  x="214.67" y="799.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (13,004,622 samples, 0.02%)</title><rect x="163.3" y="933" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="166.31" y="943.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (45,170,315 samples, 0.06%)</title><rect x="364.7" y="789" width="0.7" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="367.71" y="799.5" ></text>
+</g>
+<g >
+<title>ip_queue_xmit (190,738,607 samples, 0.24%)</title><rect x="212.3" y="645" width="2.9" height="15.0" fill="rgb(230,119,28)" rx="2" ry="2" />
+<text  x="215.30" y="655.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Write&gt;::write_vectored (258,345,624 samples, 0.33%)</title><rect x="211.3" y="917" width="3.9" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="214.28" y="927.5" ></text>
+</g>
+<g >
+<title>loopback_xmit (14,790,388 samples, 0.02%)</title><rect x="23.9" y="549" width="0.2" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="26.90" y="559.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (988,386,703 samples, 1.26%)</title><rect x="599.9" y="917" width="14.9" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="602.90" y="927.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (129,312,745 samples, 0.16%)</title><rect x="587.2" y="789" width="1.9" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="590.19" y="799.5" ></text>
+</g>
+<g >
+<title>napi_consume_skb (32,852,121 samples, 0.04%)</title><rect x="214.7" y="421" width="0.5" height="15.0" fill="rgb(207,11,2)" rx="2" ry="2" />
+<text  x="217.67" y="431.5" ></text>
+</g>
+<g >
+<title>do_madvise (201,643,086 samples, 0.26%)</title><rect x="297.0" y="837" width="3.1" height="15.0" fill="rgb(224,88,21)" rx="2" ry="2" />
+<text  x="300.04" y="847.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (35,213,739 samples, 0.04%)</title><rect x="618.9" y="805" width="0.5" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="621.91" y="815.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (13,629,107 samples, 0.02%)</title><rect x="294.7" y="933" width="0.3" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="297.75" y="943.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (657,561,526 samples, 0.84%)</title><rect x="201.4" y="949" width="9.9" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="204.39" y="959.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (129,312,745 samples, 0.16%)</title><rect x="587.2" y="917" width="1.9" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="590.19" y="927.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (35,213,739 samples, 0.04%)</title><rect x="618.9" y="933" width="0.5" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="621.91" y="943.5" ></text>
+</g>
+<g >
+<title>alloc_anon_folio (269,482,871 samples, 0.34%)</title><rect x="67.1" y="837" width="4.1" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="70.11" y="847.5" ></text>
+</g>
+<g >
+<title>folio_batch_move_lru (51,856,854 samples, 0.07%)</title><rect x="612.0" y="789" width="0.7" height="15.0" fill="rgb(207,10,2)" rx="2" ry="2" />
+<text  x="614.96" y="799.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (13,542,812 samples, 0.02%)</title><rect x="117.1" y="805" width="0.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="120.12" y="815.5" ></text>
+</g>
+<g >
+<title>hyper::proto::h1::conn::Conn&lt;I,B,T&gt;::poll_read_head (14,961,338 samples, 0.02%)</title><rect x="301.0" y="965" width="0.3" height="15.0" fill="rgb(251,214,51)" rx="2" ry="2" />
+<text  x="304.03" y="975.5" ></text>
+</g>
+<g >
+<title>mod_memcg_state (12,237,635 samples, 0.02%)</title><rect x="23.3" y="213" width="0.2" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="26.30" y="223.5" ></text>
+</g>
+<g >
+<title>prepare_task_switch (13,571,618 samples, 0.02%)</title><rect x="366.7" y="789" width="0.2" height="15.0" fill="rgb(224,88,21)" rx="2" ry="2" />
+<text  x="369.68" y="799.5" ></text>
+</g>
+<g >
+<title>_ZN80_$LT$serde_json..de..SeqAccess$LT$R$GT$$u20$as$u20$serde_core..de..SeqAccess$GT$17next_element_seed16has_next_element17h9de3ae74053ded0fE.llvm.2615225658284152995 (1,104,746,905 samples, 1.41%)</title><rect x="236.7" y="949" width="16.6" height="15.0" fill="rgb(216,53,12)" rx="2" ry="2" />
+<text  x="239.70" y="959.5" ></text>
+</g>
+<g >
+<title>nf_hook_slow (28,145,293 samples, 0.04%)</title><rect x="212.5" y="581" width="0.4" height="15.0" fill="rgb(243,175,42)" rx="2" ry="2" />
+<text  x="215.48" y="591.5" ></text>
+</g>
+<g >
+<title>task_tick_fair (33,230,685 samples, 0.04%)</title><rect x="673.2" y="805" width="0.5" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="676.15" y="815.5" ></text>
+</g>
+<g >
+<title>__next_zones_zonelist (13,539,611 samples, 0.02%)</title><rect x="67.1" y="773" width="0.2" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="70.11" y="783.5" ></text>
+</g>
+<g >
+<title>do_vmi_align_munmap (147,651,778 samples, 0.19%)</title><rect x="260.7" y="821" width="2.2" height="15.0" fill="rgb(211,29,7)" rx="2" ry="2" />
+<text  x="263.69" y="831.5" ></text>
+</g>
+<g >
+<title>tcp_v4_rcv (84,949,349 samples, 0.11%)</title><rect x="213.4" y="293" width="1.3" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="216.39" y="303.5" ></text>
+</g>
+<g >
+<title>realloc (32,961,342 samples, 0.04%)</title><rect x="277.8" y="949" width="0.5" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="280.81" y="959.5" ></text>
+</g>
+<g >
+<title>cfree (12,378,202 samples, 0.02%)</title><rect x="164.7" y="933" width="0.2" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="167.68" y="943.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (45,170,315 samples, 0.06%)</title><rect x="364.7" y="853" width="0.7" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="367.71" y="863.5" ></text>
+</g>
+<g >
+<title>tlb_batch_pages_flush (32,286,508 samples, 0.04%)</title><rect x="262.4" y="693" width="0.5" height="15.0" fill="rgb(234,133,32)" rx="2" ry="2" />
+<text  x="265.42" y="703.5" ></text>
+</g>
+<g >
+<title>__wake_up_common (40,143,433 samples, 0.05%)</title><rect x="214.1" y="181" width="0.6" height="15.0" fill="rgb(248,197,47)" rx="2" ry="2" />
+<text  x="217.07" y="191.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (79,269,956 samples, 0.10%)</title><rect x="206.9" y="805" width="1.2" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="209.87" y="815.5" ></text>
+</g>
+<g >
+<title>memcg_check_events (12,356,247 samples, 0.02%)</title><rect x="17.2" y="565" width="0.2" height="15.0" fill="rgb(206,4,1)" rx="2" ry="2" />
+<text  x="20.23" y="575.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (14,512,396 samples, 0.02%)</title><rect x="215.2" y="933" width="0.2" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="218.16" y="943.5" ></text>
+</g>
+<g >
+<title>_ZN5alloc7raw_vec11finish_grow17h72c317a334a2aa8aE.llvm.7503029637561633699 (1,067,010,989 samples, 1.36%)</title><rect x="278.3" y="965" width="16.0" height="15.0" fill="rgb(213,39,9)" rx="2" ry="2" />
+<text  x="281.31" y="975.5" ></text>
+</g>
+<g >
+<title>__vm_munmap (32,660,172 samples, 0.04%)</title><rect x="618.4" y="853" width="0.5" height="15.0" fill="rgb(231,121,28)" rx="2" ry="2" />
+<text  x="621.42" y="863.5" ></text>
+</g>
+<g >
+<title>do_vmi_munmap (32,660,172 samples, 0.04%)</title><rect x="618.4" y="837" width="0.5" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="621.42" y="847.5" ></text>
+</g>
+<g >
+<title>ip_protocol_deliver_rcu (26,065,092 samples, 0.03%)</title><rect x="23.1" y="357" width="0.4" height="15.0" fill="rgb(215,49,11)" rx="2" ry="2" />
+<text  x="26.09" y="367.5" ></text>
+</g>
+<g >
+<title>pmd_val (12,869,968 samples, 0.02%)</title><rect x="21.9" y="645" width="0.2" height="15.0" fill="rgb(239,159,38)" rx="2" ry="2" />
+<text  x="24.91" y="655.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (454,803,919 samples, 0.58%)</title><rect x="15.1" y="645" width="6.8" height="15.0" fill="rgb(207,9,2)" rx="2" ry="2" />
+<text  x="18.08" y="655.5" ></text>
+</g>
+<g >
+<title>_ZN80_$LT$serde_json..de..MapAccess$LT$R$GT$$u20$as$u20$serde_core..de..MapAccess$GT$13next_key_seed12has_next_key17h6e9303afd158b607E.llvm.2615225658284152995 (76,844,731 samples, 0.10%)</title><rect x="235.5" y="949" width="1.2" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="238.55" y="959.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::MapAccess&lt;X&gt; as serde_core::de::MapAccess&gt;::next_key_seed (25,264,278 samples, 0.03%)</title><rect x="165.8" y="949" width="0.4" height="15.0" fill="rgb(211,31,7)" rx="2" ry="2" />
+<text  x="168.82" y="959.5" ></text>
+</g>
+<g >
+<title>free_pages_and_swap_cache (32,286,508 samples, 0.04%)</title><rect x="262.4" y="677" width="0.5" height="15.0" fill="rgb(222,82,19)" rx="2" ry="2" />
+<text  x="265.42" y="687.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_one_core (54,226,898 samples, 0.07%)</title><rect x="23.1" y="421" width="0.8" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="26.09" y="431.5" ></text>
+</g>
+<g >
+<title>tcp_ack (26,065,092 samples, 0.03%)</title><rect x="23.1" y="293" width="0.4" height="15.0" fill="rgb(230,115,27)" rx="2" ry="2" />
+<text  x="26.09" y="303.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (13,263,167 samples, 0.02%)</title><rect x="57.5" y="821" width="0.2" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="60.46" y="831.5" ></text>
+</g>
+<g >
+<title>folio_add_lru_vma (65,988,307 samples, 0.08%)</title><rect x="20.5" y="597" width="1.0" height="15.0" fill="rgb(252,216,51)" rx="2" ry="2" />
+<text  x="23.55" y="607.5" ></text>
+</g>
+<g >
+<title>lock_vma_under_rcu (23,634,354 samples, 0.03%)</title><rect x="74.6" y="901" width="0.3" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="77.55" y="911.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (84,949,349 samples, 0.11%)</title><rect x="213.4" y="261" width="1.3" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="216.39" y="271.5" ></text>
+</g>
+<g >
+<title>__folio_put (13,827,457 samples, 0.02%)</title><rect x="23.1" y="229" width="0.2" height="15.0" fill="rgb(224,91,21)" rx="2" ry="2" />
+<text  x="26.09" y="239.5" ></text>
+</g>
+<g >
+<title>[unknown] (12,957,667 samples, 0.02%)</title><rect x="258.5" y="917" width="0.2" height="15.0" fill="rgb(210,24,5)" rx="2" ry="2" />
+<text  x="261.47" y="927.5" ></text>
+</g>
+<g >
+<title>__pte_offset_map (13,720,766 samples, 0.02%)</title><rect x="66.9" y="821" width="0.2" height="15.0" fill="rgb(249,205,49)" rx="2" ry="2" />
+<text  x="69.90" y="831.5" ></text>
+</g>
+<g >
+<title>__folio_throttle_swaprate (14,480,579 samples, 0.02%)</title><rect x="59.6" y="837" width="0.2" height="15.0" fill="rgb(239,160,38)" rx="2" ry="2" />
+<text  x="62.61" y="847.5" ></text>
+</g>
+<g >
+<title>core::slice::sort::shared::smallsort::insertion_sort_shift_left (26,145,451 samples, 0.03%)</title><rect x="300.1" y="965" width="0.4" height="15.0" fill="rgb(251,214,51)" rx="2" ry="2" />
+<text  x="303.07" y="975.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock (13,183,289 samples, 0.02%)</title><rect x="206.7" y="821" width="0.2" height="15.0" fill="rgb(239,160,38)" rx="2" ry="2" />
+<text  x="209.68" y="831.5" ></text>
+</g>
+<g >
+<title>epoll_wait (26,770,293 samples, 0.03%)</title><rect x="301.3" y="949" width="0.4" height="15.0" fill="rgb(238,154,36)" rx="2" ry="2" />
+<text  x="304.26" y="959.5" ></text>
+</g>
+<g >
+<title>__raw_spin_lock_irqsave (13,065,540 samples, 0.02%)</title><rect x="20.7" y="533" width="0.2" height="15.0" fill="rgb(233,132,31)" rx="2" ry="2" />
+<text  x="23.74" y="543.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (175,345,797 samples, 0.22%)</title><rect x="609.3" y="805" width="2.7" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="612.32" y="815.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver_finish (40,029,169 samples, 0.05%)</title><rect x="23.1" y="373" width="0.6" height="15.0" fill="rgb(225,95,22)" rx="2" ry="2" />
+<text  x="26.09" y="383.5" ></text>
+</g>
+<g >
+<title>folio_remove_rmap_ptes (62,729,641 samples, 0.08%)</title><rect x="261.5" y="709" width="0.9" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="264.48" y="719.5" ></text>
+</g>
+<g >
+<title>__x64_sys_write (13,358,901 samples, 0.02%)</title><rect x="301.7" y="869" width="0.2" height="15.0" fill="rgb(246,189,45)" rx="2" ry="2" />
+<text  x="304.66" y="879.5" ></text>
+</g>
+<g >
+<title>_ZN5tokio7runtime4time6Driver13park_internal17h870362435e2ea766E.llvm.9267171245668785222 (26,661,991 samples, 0.03%)</title><rect x="294.3" y="965" width="0.4" height="15.0" fill="rgb(241,168,40)" rx="2" ry="2" />
+<text  x="297.35" y="975.5" ></text>
+</g>
+<g >
+<title>tlb_flush_mmu (32,286,508 samples, 0.04%)</title><rect x="262.4" y="709" width="0.5" height="15.0" fill="rgb(214,45,10)" rx="2" ry="2" />
+<text  x="265.42" y="719.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver (40,029,169 samples, 0.05%)</title><rect x="23.1" y="389" width="0.6" height="15.0" fill="rgb(230,116,27)" rx="2" ry="2" />
+<text  x="26.09" y="399.5" ></text>
+</g>
+<g >
+<title>__libc_calloc (32,806,504 samples, 0.04%)</title><rect x="366.9" y="949" width="0.5" height="15.0" fill="rgb(205,4,0)" rx="2" ry="2" />
+<text  x="369.89" y="959.5" ></text>
+</g>
+<g >
+<title>&lt;serde_core::de::impls::&lt;impl serde_core::de::Deserialize for alloc::vec::Vec&lt;T&gt;&gt;::deserialize::VecVisitor&lt;T&gt; as serde_core::de::Visitor&gt;::visit_seq (606,240,587 samples, 0.77%)</title><rect x="119.3" y="949" width="9.1" height="15.0" fill="rgb(214,45,10)" rx="2" ry="2" />
+<text  x="122.25" y="959.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (1,238,343,944 samples, 1.58%)</title><rect x="56.3" y="933" width="18.6" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="59.29" y="943.5" ></text>
+</g>
+<g >
+<title>mio::poll::Poll::poll (26,770,293 samples, 0.03%)</title><rect x="301.3" y="965" width="0.4" height="15.0" fill="rgb(215,46,11)" rx="2" ry="2" />
+<text  x="304.26" y="975.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (25,980,662 samples, 0.03%)</title><rect x="198.5" y="933" width="0.4" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="201.53" y="943.5" ></text>
+</g>
+<g >
+<title>do_vmi_align_munmap (32,660,172 samples, 0.04%)</title><rect x="618.4" y="821" width="0.5" height="15.0" fill="rgb(211,29,7)" rx="2" ry="2" />
+<text  x="621.42" y="831.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (45,170,315 samples, 0.06%)</title><rect x="364.7" y="885" width="0.7" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="367.71" y="895.5" ></text>
+</g>
+<g >
+<title>nft_do_chain_ipv4 (14,197,729 samples, 0.02%)</title><rect x="23.7" y="373" width="0.2" height="15.0" fill="rgb(213,40,9)" rx="2" ry="2" />
+<text  x="26.69" y="383.5" ></text>
+</g>
+<g >
+<title>percpu_counter_add_batch (26,773,237 samples, 0.03%)</title><rect x="209.1" y="821" width="0.4" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="212.07" y="831.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (51,497,104 samples, 0.07%)</title><rect x="15.9" y="581" width="0.7" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="18.86" y="591.5" ></text>
+</g>
+<g >
+<title>tcp_send_ack (93,236,790 samples, 0.12%)</title><rect x="22.7" y="741" width="1.4" height="15.0" fill="rgb(214,43,10)" rx="2" ry="2" />
+<text  x="25.72" y="751.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (33,230,685 samples, 0.04%)</title><rect x="673.2" y="821" width="0.5" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="676.15" y="831.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (269,482,871 samples, 0.34%)</title><rect x="67.1" y="789" width="4.1" height="15.0" fill="rgb(233,129,30)" rx="2" ry="2" />
+<text  x="70.11" y="799.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_one_core (84,949,349 samples, 0.11%)</title><rect x="213.4" y="373" width="1.3" height="15.0" fill="rgb(215,47,11)" rx="2" ry="2" />
+<text  x="216.39" y="383.5" ></text>
+</g>
+<g >
+<title>__tlb_remove_page_size (15,436,196 samples, 0.02%)</title><rect x="298.5" y="725" width="0.3" height="15.0" fill="rgb(210,25,6)" rx="2" ry="2" />
+<text  x="301.53" y="735.5" ></text>
+</g>
+<g >
+<title>select_task_rq_fair (27,630,383 samples, 0.04%)</title><rect x="214.1" y="53" width="0.4" height="15.0" fill="rgb(211,29,7)" rx="2" ry="2" />
+<text  x="217.07" y="63.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (45,170,315 samples, 0.06%)</title><rect x="364.7" y="821" width="0.7" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="367.71" y="831.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (140,083,580 samples, 0.18%)</title><rect x="18.4" y="581" width="2.1" height="15.0" fill="rgb(245,187,44)" rx="2" ry="2" />
+<text  x="21.44" y="591.5" ></text>
+</g>
+<g >
+<title>ktime_get_with_offset (13,964,077 samples, 0.02%)</title><rect x="23.5" y="357" width="0.2" height="15.0" fill="rgb(232,124,29)" rx="2" ry="2" />
+<text  x="26.48" y="367.5" ></text>
+</g>
+<g >
+<title>ip_finish_output2 (150,012,784 samples, 0.19%)</title><rect x="212.9" y="549" width="2.3" height="15.0" fill="rgb(219,67,16)" rx="2" ry="2" />
+<text  x="215.91" y="559.5" ></text>
+</g>
+<g >
+<title>hrtimer_interrupt (13,004,622 samples, 0.02%)</title><rect x="163.3" y="885" width="0.2" height="15.0" fill="rgb(228,109,26)" rx="2" ry="2" />
+<text  x="166.31" y="895.5" ></text>
+</g>
+<g >
+<title>__tcp_cleanup_rbuf (93,236,790 samples, 0.12%)</title><rect x="22.7" y="757" width="1.4" height="15.0" fill="rgb(206,4,1)" rx="2" ry="2" />
+<text  x="25.72" y="767.5" ></text>
+</g>
+<g >
+<title>serde_json::de::Deserializer&lt;R&gt;::parse_decimal (4,148,324,869 samples, 5.29%)</title><rect x="303.4" y="965" width="62.4" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="306.42" y="975.5" >serde_..</text>
+</g>
+<g >
+<title>__ip_queue_xmit (93,236,790 samples, 0.12%)</title><rect x="22.7" y="677" width="1.4" height="15.0" fill="rgb(253,223,53)" rx="2" ry="2" />
+<text  x="25.72" y="687.5" ></text>
+</g>
+<g >
+<title>sock_recvmsg (937,567,640 samples, 1.19%)</title><rect x="10.2" y="837" width="14.1" height="15.0" fill="rgb(206,5,1)" rx="2" ry="2" />
+<text  x="13.22" y="847.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (1,739,852,813 samples, 2.22%)</title><rect x="589.1" y="949" width="26.2" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="592.13" y="959.5" >[..</text>
+</g>
+<g >
+<title>__alloc_pages (11,638,691 samples, 0.01%)</title><rect x="294.2" y="757" width="0.1" height="15.0" fill="rgb(233,129,30)" rx="2" ry="2" />
+<text  x="297.17" y="767.5" ></text>
+</g>
+<g >
+<title>__futex_wait (44,177,212 samples, 0.06%)</title><rect x="366.2" y="853" width="0.7" height="15.0" fill="rgb(207,12,3)" rx="2" ry="2" />
+<text  x="369.22" y="863.5" ></text>
+</g>
+<g >
+<title>get_page_from_freelist (255,943,260 samples, 0.33%)</title><rect x="67.3" y="773" width="3.9" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="70.31" y="783.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (13,004,622 samples, 0.02%)</title><rect x="163.3" y="805" width="0.2" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="166.31" y="815.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (514,464,580 samples, 0.66%)</title><rect x="286.4" y="917" width="7.8" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="289.44" y="927.5" ></text>
+</g>
+<g >
+<title>tcp_clean_rtx_queue.constprop.0 (26,065,092 samples, 0.03%)</title><rect x="23.1" y="277" width="0.4" height="15.0" fill="rgb(211,30,7)" rx="2" ry="2" />
+<text  x="26.09" y="287.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (26,378,113 samples, 0.03%)</title><rect x="17.4" y="581" width="0.4" height="15.0" fill="rgb(210,27,6)" rx="2" ry="2" />
+<text  x="20.42" y="591.5" ></text>
+</g>
+<g >
+<title>__tcp_send_ack.part.0 (93,236,790 samples, 0.12%)</title><rect x="22.7" y="725" width="1.4" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="25.72" y="735.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (13,107,249 samples, 0.02%)</title><rect x="294.3" y="933" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="297.35" y="943.5" ></text>
+</g>
+<g >
+<title>tlb_finish_mmu (98,752,416 samples, 0.13%)</title><rect x="297.0" y="773" width="1.5" height="15.0" fill="rgb(251,212,50)" rx="2" ry="2" />
+<text  x="300.04" y="783.5" ></text>
+</g>
+<g >
+<title>consume_stock (14,494,638 samples, 0.02%)</title><rect x="206.5" y="789" width="0.2" height="15.0" fill="rgb(237,149,35)" rx="2" ry="2" />
+<text  x="209.46" y="799.5" ></text>
+</g>
+<g >
+<title>tcp_v4_rcv (26,065,092 samples, 0.03%)</title><rect x="23.1" y="341" width="0.4" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="26.09" y="351.5" ></text>
+</g>
+<g >
+<title>__kfree_skb (13,827,457 samples, 0.02%)</title><rect x="23.1" y="261" width="0.2" height="15.0" fill="rgb(213,40,9)" rx="2" ry="2" />
+<text  x="26.09" y="271.5" ></text>
+</g>
+<g >
+<title>tick_nohz_highres_handler (25,980,662 samples, 0.03%)</title><rect x="198.5" y="853" width="0.4" height="15.0" fill="rgb(215,50,11)" rx="2" ry="2" />
+<text  x="201.53" y="863.5" ></text>
+</g>
+<g >
+<title>zap_pmd_range.isra.0 (32,660,172 samples, 0.04%)</title><rect x="618.4" y="741" width="0.5" height="15.0" fill="rgb(244,180,43)" rx="2" ry="2" />
+<text  x="621.42" y="751.5" ></text>
+</g>
+<g >
+<title>security_socket_recvmsg (12,588,317 samples, 0.02%)</title><rect x="24.1" y="821" width="0.2" height="15.0" fill="rgb(254,226,54)" rx="2" ry="2" />
+<text  x="27.13" y="831.5" ></text>
+</g>
+<g >
+<title>ip_output (150,012,784 samples, 0.19%)</title><rect x="212.9" y="597" width="2.3" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="215.91" y="607.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (25,491,489 samples, 0.03%)</title><rect x="215.6" y="901" width="0.4" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="218.57" y="911.5" ></text>
+</g>
+<g >
+<title>alloc_pages_mpol (79,269,956 samples, 0.10%)</title><rect x="206.9" y="789" width="1.2" height="15.0" fill="rgb(254,227,54)" rx="2" ry="2" />
+<text  x="209.87" y="799.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (36,318,004 samples, 0.05%)</title><rect x="73.8" y="837" width="0.6" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="76.82" y="847.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (34,391,129 samples, 0.04%)</title><rect x="1186.0" y="885" width="0.6" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1189.04" y="895.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (33,230,685 samples, 0.04%)</title><rect x="673.2" y="917" width="0.5" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="676.15" y="927.5" ></text>
+</g>
+<g >
+<title>&lt;serde_json::read::SliceRead as serde_json::read::Read&gt;::parse_str (25,846,981 samples, 0.03%)</title><rect x="163.5" y="949" width="0.4" height="15.0" fill="rgb(236,145,34)" rx="2" ry="2" />
+<text  x="166.51" y="959.5" ></text>
+</g>
+<g >
+<title>perf_event_context_sched_out (13,571,618 samples, 0.02%)</title><rect x="366.7" y="757" width="0.2" height="15.0" fill="rgb(242,170,40)" rx="2" ry="2" />
+<text  x="369.68" y="767.5" ></text>
+</g>
+<g >
+<title>lru_add_fn (51,856,854 samples, 0.07%)</title><rect x="612.0" y="773" width="0.7" height="15.0" fill="rgb(208,14,3)" rx="2" ry="2" />
+<text  x="614.96" y="783.5" ></text>
+</g>
+<g >
+<title>tokio::runtime::task::waker::wake_by_val (12,957,667 samples, 0.02%)</title><rect x="258.5" y="949" width="0.2" height="15.0" fill="rgb(223,83,19)" rx="2" ry="2" />
+<text  x="261.47" y="959.5" ></text>
+</g>
+<g >
+<title>rmqueue_bulk (51,973,507 samples, 0.07%)</title><rect x="70.4" y="725" width="0.8" height="15.0" fill="rgb(235,138,33)" rx="2" ry="2" />
+<text  x="73.38" y="735.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (25,491,489 samples, 0.03%)</title><rect x="215.6" y="869" width="0.4" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="218.57" y="879.5" ></text>
+</g>
+<g >
+<title>__schedule (44,177,212 samples, 0.06%)</title><rect x="366.2" y="805" width="0.7" height="15.0" fill="rgb(227,103,24)" rx="2" ry="2" />
+<text  x="369.22" y="815.5" ></text>
+</g>
+<g >
+<title>update_process_times (13,542,812 samples, 0.02%)</title><rect x="117.1" y="821" width="0.2" height="15.0" fill="rgb(250,209,50)" rx="2" ry="2" />
+<text  x="120.12" y="831.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_irqsave (12,453,170 samples, 0.02%)</title><rect x="365.4" y="885" width="0.2" height="15.0" fill="rgb(247,195,46)" rx="2" ry="2" />
+<text  x="368.39" y="895.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::scan_block (14,749,867,950 samples, 18.79%)</title><rect x="367.4" y="965" width="221.7" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="370.38" y="975.5" >vector_db_skeleton::db::scan_..</text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (25,980,662 samples, 0.03%)</title><rect x="198.5" y="917" width="0.4" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="201.53" y="927.5" ></text>
+</g>
+<g >
+<title>irqentry_exit (12,193,400 samples, 0.02%)</title><rect x="210.3" y="901" width="0.2" height="15.0" fill="rgb(219,66,15)" rx="2" ry="2" />
+<text  x="213.31" y="911.5" ></text>
+</g>
+<g >
+<title>tcp_write_xmit (204,315,190 samples, 0.26%)</title><rect x="212.1" y="677" width="3.1" height="15.0" fill="rgb(231,122,29)" rx="2" ry="2" />
+<text  x="215.09" y="687.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::TrackedSeed&lt;X&gt; as serde_core::de::DeserializeSeed&gt;::deserialize (2,340,828,924 samples, 2.98%)</title><rect x="166.2" y="949" width="35.2" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="169.20" y="959.5" >&lt;s..</text>
+</g>
+<g >
+<title>nf_conntrack_in (28,145,293 samples, 0.04%)</title><rect x="212.5" y="549" width="0.4" height="15.0" fill="rgb(206,8,2)" rx="2" ry="2" />
+<text  x="215.48" y="559.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (13,347,687 samples, 0.02%)</title><rect x="302.8" y="917" width="0.2" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="305.82" y="927.5" ></text>
+</g>
+<g >
+<title>handle_pte_fault (35,213,739 samples, 0.04%)</title><rect x="618.9" y="853" width="0.5" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="621.91" y="863.5" ></text>
+</g>
+<g >
+<title>__sysvec_apic_timer_interrupt (129,312,745 samples, 0.16%)</title><rect x="587.2" y="901" width="1.9" height="15.0" fill="rgb(242,173,41)" rx="2" ry="2" />
+<text  x="590.19" y="911.5" ></text>
+</g>
+<g >
+<title>task_tick_fair (12,438,053 samples, 0.02%)</title><rect x="42.0" y="805" width="0.2" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="45.03" y="815.5" ></text>
+</g>
+<g >
+<title>policy_nodemask (13,451,741 samples, 0.02%)</title><rect x="20.3" y="549" width="0.2" height="15.0" fill="rgb(221,74,17)" rx="2" ry="2" />
+<text  x="23.34" y="559.5" ></text>
+</g>
+<g >
+<title>handle_pte_fault (318,666,286 samples, 0.41%)</title><rect x="204.9" y="853" width="4.8" height="15.0" fill="rgb(217,57,13)" rx="2" ry="2" />
+<text  x="207.89" y="863.5" ></text>
+</g>
+<g >
+<title>process_backlog (84,949,349 samples, 0.11%)</title><rect x="213.4" y="405" width="1.3" height="15.0" fill="rgb(224,90,21)" rx="2" ry="2" />
+<text  x="216.39" y="415.5" ></text>
+</g>
+<g >
+<title>vector_db_skeleton::db::VectorDB::search (32,806,504 samples, 0.04%)</title><rect x="366.9" y="965" width="0.5" height="15.0" fill="rgb(223,85,20)" rx="2" ry="2" />
+<text  x="369.89" y="975.5" ></text>
+</g>
+<g >
+<title>default_wake_function (40,143,433 samples, 0.05%)</title><rect x="214.1" y="101" width="0.6" height="15.0" fill="rgb(240,162,38)" rx="2" ry="2" />
+<text  x="217.07" y="111.5" ></text>
+</g>
+<g >
+<title>sync_regs (35,230,499 samples, 0.04%)</title><rect x="614.8" y="933" width="0.5" height="15.0" fill="rgb(228,106,25)" rx="2" ry="2" />
+<text  x="617.76" y="943.5" ></text>
+</g>
+<g >
+<title>__lruvec_stat_mod_folio (85,847,404 samples, 0.11%)</title><rect x="72.5" y="821" width="1.3" height="15.0" fill="rgb(246,191,45)" rx="2" ry="2" />
+<text  x="75.53" y="831.5" ></text>
+</g>
+<g >
+<title>skb_release_data (32,852,121 samples, 0.04%)</title><rect x="214.7" y="405" width="0.5" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="217.67" y="415.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (201,643,086 samples, 0.26%)</title><rect x="297.0" y="901" width="3.1" height="15.0" fill="rgb(218,63,15)" rx="2" ry="2" />
+<text  x="300.04" y="911.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (470,413,519 samples, 0.60%)</title><rect x="59.8" y="837" width="7.1" height="15.0" fill="rgb(218,60,14)" rx="2" ry="2" />
+<text  x="62.83" y="847.5" ></text>
+</g>
+<g >
+<title>vector-db-skele (39,967,250,149 samples, 50.92%)</title><rect x="589.1" y="981" width="600.9" height="15.0" fill="rgb(209,20,4)" rx="2" ry="2" />
+<text  x="592.13" y="991.5" >vector-db-skele</text>
+</g>
+<g >
+<title>alloc_anon_folio (167,050,701 samples, 0.21%)</title><rect x="18.0" y="597" width="2.5" height="15.0" fill="rgb(223,86,20)" rx="2" ry="2" />
+<text  x="21.04" y="607.5" ></text>
+</g>
+<g >
+<title>sysvec_apic_timer_interrupt (13,004,622 samples, 0.02%)</title><rect x="163.3" y="917" width="0.2" height="15.0" fill="rgb(220,69,16)" rx="2" ry="2" />
+<text  x="166.31" y="927.5" ></text>
+</g>
+<g >
+<title>folio_add_lru (51,856,854 samples, 0.07%)</title><rect x="612.0" y="805" width="0.7" height="15.0" fill="rgb(208,17,4)" rx="2" ry="2" />
+<text  x="614.96" y="815.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (25,980,662 samples, 0.03%)</title><rect x="198.5" y="837" width="0.4" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="201.53" y="847.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_apic_timer_interrupt (71,422,047 samples, 0.09%)</title><rect x="364.7" y="949" width="1.1" height="15.0" fill="rgb(232,127,30)" rx="2" ry="2" />
+<text  x="367.71" y="959.5" ></text>
+</g>
+<g >
+<title>folio_remove_rmap_ptes (14,303,102 samples, 0.02%)</title><rect x="298.8" y="725" width="0.2" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="301.76" y="735.5" ></text>
+</g>
+<g >
+<title>do_softirq.part.0 (117,801,470 samples, 0.15%)</title><rect x="213.4" y="485" width="1.8" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="216.39" y="495.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;mut serde_json::de::Deserializer&lt;R&gt; as serde_core::de::Deserializer&gt;::deserialize_u64 (11,891,870 samples, 0.02%)</title><rect x="119.1" y="949" width="0.2" height="15.0" fill="rgb(212,35,8)" rx="2" ry="2" />
+<text  x="122.07" y="959.5" ></text>
+</g>
+<g >
+<title>mio::sys::unix::waker::Waker::wake (13,358,901 samples, 0.02%)</title><rect x="301.7" y="965" width="0.2" height="15.0" fill="rgb(246,192,46)" rx="2" ry="2" />
+<text  x="304.66" y="975.5" ></text>
+</g>
+<g >
+<title>ip_local_out (93,236,790 samples, 0.12%)</title><rect x="22.7" y="661" width="1.4" height="15.0" fill="rgb(233,131,31)" rx="2" ry="2" />
+<text  x="25.72" y="671.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_commit_charge (233,537,192 samples, 0.30%)</title><rect x="61.9" y="821" width="3.5" height="15.0" fill="rgb(239,158,37)" rx="2" ry="2" />
+<text  x="64.88" y="831.5" ></text>
+</g>
+<g >
+<title>ktime_get_update_offsets_now (13,798,562 samples, 0.02%)</title><rect x="365.6" y="885" width="0.2" height="15.0" fill="rgb(243,178,42)" rx="2" ry="2" />
+<text  x="368.58" y="895.5" ></text>
+</g>
+<g >
+<title>ip_finish_output2 (81,037,183 samples, 0.10%)</title><rect x="22.9" y="597" width="1.2" height="15.0" fill="rgb(219,67,16)" rx="2" ry="2" />
+<text  x="25.91" y="607.5" ></text>
+</g>
+<g >
+<title>__sys_recvfrom (937,567,640 samples, 1.19%)</title><rect x="10.2" y="853" width="14.1" height="15.0" fill="rgb(247,197,47)" rx="2" ry="2" />
+<text  x="13.22" y="863.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (26,129,544 samples, 0.03%)</title><rect x="208.3" y="741" width="0.4" height="15.0" fill="rgb(226,100,24)" rx="2" ry="2" />
+<text  x="211.28" y="751.5" ></text>
+</g>
+<g >
+<title>__vm_munmap (147,651,778 samples, 0.19%)</title><rect x="260.7" y="853" width="2.2" height="15.0" fill="rgb(231,121,28)" rx="2" ry="2" />
+<text  x="263.69" y="863.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (13,263,167 samples, 0.02%)</title><rect x="57.5" y="837" width="0.2" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="60.46" y="847.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (11,581,957 samples, 0.01%)</title><rect x="198.4" y="933" width="0.1" height="15.0" fill="rgb(223,84,20)" rx="2" ry="2" />
+<text  x="201.36" y="943.5" ></text>
+</g>
+<g >
+<title>free_unref_page_list (32,286,508 samples, 0.04%)</title><rect x="262.4" y="645" width="0.5" height="15.0" fill="rgb(221,77,18)" rx="2" ry="2" />
+<text  x="265.42" y="655.5" ></text>
+</g>
+<g >
+<title>madvise_vma_behavior (201,643,086 samples, 0.26%)</title><rect x="297.0" y="805" width="3.1" height="15.0" fill="rgb(252,218,52)" rx="2" ry="2" />
+<text  x="300.04" y="815.5" ></text>
+</g>
+<g >
+<title>perf_event_task_tick (13,263,167 samples, 0.02%)</title><rect x="57.5" y="757" width="0.2" height="15.0" fill="rgb(205,3,0)" rx="2" ry="2" />
+<text  x="60.46" y="767.5" ></text>
+</g>
+<g >
+<title>lock_vma_under_rcu (25,491,489 samples, 0.03%)</title><rect x="215.6" y="837" width="0.4" height="15.0" fill="rgb(251,211,50)" rx="2" ry="2" />
+<text  x="218.57" y="847.5" ></text>
+</g>
+<g >
+<title>folio_add_lru (65,988,307 samples, 0.08%)</title><rect x="20.5" y="581" width="1.0" height="15.0" fill="rgb(208,17,4)" rx="2" ry="2" />
+<text  x="23.55" y="591.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (937,567,640 samples, 1.19%)</title><rect x="10.2" y="885" width="14.1" height="15.0" fill="rgb(247,194,46)" rx="2" ry="2" />
+<text  x="13.22" y="895.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (1,023,613,790 samples, 1.30%)</title><rect x="599.4" y="933" width="15.4" height="15.0" fill="rgb(225,93,22)" rx="2" ry="2" />
+<text  x="602.37" y="943.5" ></text>
+</g>
+<g >
+<title>native_write_msr (33,092,960 samples, 0.04%)</title><rect x="1181.9" y="837" width="0.5" height="15.0" fill="rgb(237,151,36)" rx="2" ry="2" />
+<text  x="1184.91" y="847.5" ></text>
+</g>
+<g >
+<title>percpu_counter_add_batch (35,220,893 samples, 0.04%)</title><rect x="613.7" y="821" width="0.6" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="616.75" y="831.5" ></text>
+</g>
+<g >
+<title>tick_sched_handle (13,542,812 samples, 0.02%)</title><rect x="117.1" y="837" width="0.2" height="15.0" fill="rgb(219,68,16)" rx="2" ry="2" />
+<text  x="120.12" y="847.5" ></text>
+</g>
+<g >
+<title>scheduler_tick (25,980,662 samples, 0.03%)</title><rect x="198.5" y="805" width="0.4" height="15.0" fill="rgb(246,190,45)" rx="2" ry="2" />
+<text  x="201.53" y="815.5" ></text>
+</g>
+<g >
+<title>nf_hook_slow (14,197,729 samples, 0.02%)</title><rect x="23.7" y="389" width="0.2" height="15.0" fill="rgb(243,175,42)" rx="2" ry="2" />
+<text  x="26.69" y="399.5" ></text>
+</g>
+<g >
+<title>unmap_vmas (147,651,778 samples, 0.19%)</title><rect x="260.7" y="789" width="2.2" height="15.0" fill="rgb(243,176,42)" rx="2" ry="2" />
+<text  x="263.69" y="799.5" ></text>
+</g>
+<g >
+<title>&lt;serde_path_to_error::de::Deserializer&lt;D&gt; as serde_core::de::Deserializer&gt;::deserialize_seq (51,096,067 samples, 0.07%)</title><rect x="164.1" y="949" width="0.8" height="15.0" fill="rgb(241,166,39)" rx="2" ry="2" />
+<text  x="167.09" y="959.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (84,949,349 samples, 0.11%)</title><rect x="213.4" y="277" width="1.3" height="15.0" fill="rgb(210,26,6)" rx="2" ry="2" />
+<text  x="216.39" y="287.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (86,545,948 samples, 0.11%)</title><rect x="60.6" y="821" width="1.3" height="15.0" fill="rgb(218,61,14)" rx="2" ry="2" />
+<text  x="63.58" y="831.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (11,638,691 samples, 0.01%)</title><rect x="294.2" y="869" width="0.1" height="15.0" fill="rgb(234,135,32)" rx="2" ry="2" />
+<text  x="297.17" y="879.5" ></text>
+</g>
+<g >
+<title>madvise_walk_vmas (201,643,086 samples, 0.26%)</title><rect x="297.0" y="821" width="3.1" height="15.0" fill="rgb(253,222,53)" rx="2" ry="2" />
+<text  x="300.04" y="831.5" ></text>
+</g>
+<g >
+<title>intel_pmu_enable_all (17,385,467 samples, 0.02%)</title><rect x="365.1" y="757" width="0.3" height="15.0" fill="rgb(205,4,1)" rx="2" ry="2" />
+<text  x="368.13" y="767.5" ></text>
+</g>
+<g >
+<title>_ZN18vector_db_skeleton2db9ivf_probe28_$u7b$$u7b$closure$u7d$$u7d$17ha824c79b2f6815c0E.llvm.13945894249247345577 (28,221,077 samples, 0.04%)</title><rect x="234.8" y="949" width="0.4" height="15.0" fill="rgb(209,22,5)" rx="2" ry="2" />
+<text  x="237.79" y="959.5" ></text>
+</g>
+<g >
+<title>perf_adjust_freq_unthr_context (129,312,745 samples, 0.16%)</title><rect x="587.2" y="773" width="1.9" height="15.0" fill="rgb(236,146,35)" rx="2" ry="2" />
+<text  x="590.19" y="783.5" ></text>
+</g>
+<g >
+<title>__hrtimer_run_queues (194,644,868 samples, 0.25%)</title><rect x="1179.0" y="869" width="2.9" height="15.0" fill="rgb(237,150,35)" rx="2" ry="2" />
+<text  x="1181.98" y="879.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (13,425,651 samples, 0.02%)</title><rect x="18.4" y="565" width="0.2" height="15.0" fill="rgb(233,129,30)" rx="2" ry="2" />
+<text  x="21.44" y="575.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (13,546,646 samples, 0.02%)</title><rect x="302.1" y="917" width="0.2" height="15.0" fill="rgb(228,108,25)" rx="2" ry="2" />
+<text  x="305.08" y="927.5" ></text>
+</g>
+</g>
+</svg>

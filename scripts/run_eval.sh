@@ -16,7 +16,8 @@
 #   API_URL         - LLM API 端点（必需）
 #   API_KEY         - LLM API 密钥（必需）
 #   MODEL_ID        - API 模型标识符（必需）
-#   THINKING_MODE   - 模型思考/推理参数模式（默认: false，可选: true/openai/kimi/gemini/reasoning/doubao）
+#   USER_AGENT      - HTTP User-Agent 请求头（可选）
+#   THINKING_MODE   - 模型思考/推理参数模式（默认: false，可选: true/openai/kimi/gemini/reasoning/doubao/deepseek）
 #   REASONING_EFFORT- 推理强度，供支持 effort 风格参数的模型使用（默认: medium，如 low/medium/high/xhigh）
 #   API_INTERVAL_MS - LLM API 调用最小间隔毫秒数，用于限速（默认: 0，不限速）
 #   CPU_CORES       - 服务器绑定的 CPU 核心，taskset 格式（默认: 0-3，空字符串禁用）
@@ -75,11 +76,12 @@ API_INTERVAL_MS="${API_INTERVAL_MS:-0}"
 CPU_CORES="${CPU_CORES:-0-3}"
 MAX_TOOL_CALLS="${MAX_TOOL_CALLS:-50}"
 DEBUG="${DEBUG:-false}"
+USER_AGENT="${USER_AGENT:-}"
 
 THINKING_MODE_NORMALIZED="$(echo "${THINKING_MODE}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')"
 MODEL_DISPLAY_NAME="${MODEL_NAME}"
 case "${THINKING_MODE_NORMALIZED}" in
-    reasoning|openai-reasoning|reasoning-effort|openrouter-openai|doubao)
+    reasoning|openai-reasoning|reasoning-effort|openrouter-openai|doubao|deepseek)
         if [[ "${REASONING_EFFORT_WAS_SET}" == "true" && -n "${REASONING_EFFORT}" ]]; then
             MODEL_DISPLAY_NAME="${MODEL_NAME}(${REASONING_EFFORT})"
         fi
@@ -251,6 +253,12 @@ step_run_agent() {
         log "  Resume mode: ON"
     fi
 
+    local user_agent_flag=""
+    if [[ -n "${USER_AGENT}" ]]; then
+        user_agent_flag="--user-agent"
+        log "  User-Agent: ${USER_AGENT}"
+    fi
+
     "${AGENT_BIN}" \
         --api-url "${API_URL}" \
         --api-key "${API_KEY}" \
@@ -267,6 +275,7 @@ step_run_agent() {
         --max-tool-calls "${MAX_TOOL_CALLS}" \
         ${debug_flag} \
         ${resume_flag} \
+        ${user_agent_flag:+${user_agent_flag} "${USER_AGENT}"} \
         || die "Agent framework exited with error"
 
     log "  Agent session complete."

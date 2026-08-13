@@ -1,0 +1,978 @@
+{
+  "metadata": {
+    "version": "1.0",
+    "generated_at": "2026-05-01",
+    "total_models": 31,
+    "data_source": "results/leaderboard.json",
+    "benchmark_dataset": "SIFT1M (1M vectors, 128 dim, uint8 in [0,255])",
+    "benchmark_workload": "10000 queries, top-K=100, recall threshold >= 0.95",
+    "hardware": "AVX-512 capable x86_64 CPU"
+  },
+
+  "generations": {
+    "G1": {
+      "name": "暴力搜索代",
+      "name_en": "Brute Force Era",
+      "qps_range": "< 100",
+      "definition": "无任何索引结构，每次查询全量线性扫描 1M 向量；只能在 SIMD 加速距离计算上发力",
+      "key_markers_required": ["NO IVF", "linear scan all vectors"],
+      "key_markers_optional": ["SIMD AVX-512/AVX2 acceleration", "rayon par_iter on full data"],
+      "typical_recall": "> 0.999 (因为是精确搜索)"
+    },
+    "G2": {
+      "name": "基础 IVF 代",
+      "name_en": "Basic IVF Era",
+      "qps_range": "100 - 1000",
+      "definition": "引入 IVF 倒排索引，但缺少深度工程优化；通常使用随机/均匀采样质心、单累加器 SIMD、无早停剪枝，K-means 训练浅或省略",
+      "key_markers_required": ["IVF with centroids", "至少缺失 G3 的 3 个标志"],
+      "key_markers_optional": ["random/stride centroid init", "no real K-means refinement", "single-acc SIMD or AVX2-only", "no early termination", "Vec<Vec> nested storage", "multi-RwLock or basic concurrency"],
+      "typical_recall": "0.95 - 0.99"
+    },
+    "G3": {
+      "name": "工程优化 IVF 代",
+      "name_en": "Engineered IVF Era",
+      "qps_range": "1000 - 2500",
+      "definition": "深度工程化的单层 IVF：真实 K-means 迭代 + 多累加器 SIMD ILP + 早停剪枝 + 高级数据结构；至少满足以下任意 3 项",
+      "key_markers_required": ["IVF with real K-means (>= 2 iter)", "multi-accumulator SIMD (>= 2)", "early termination in top-K"],
+      "key_markers_optional": ["static target_feature dispatch", "parking_lot RwLock", "CSR storage layout", "counting sort reorder", "k-means++ init"],
+      "typical_recall": "0.95 - 0.97"
+    },
+    "G4": {
+      "name": "缓存极致 IVF 代",
+      "name_en": "Cache-Optimized IVF Era",
+      "qps_range": "2500 - 3600",
+      "definition": "在 G3 基础上突破缓存/参数瓶颈；通过 (a) 批量距离 + 软件预取、(b) 多层 IVF / 层次化、或 (c) 极激进 NLIST + 深度工程，三条路线之一达到接近量化前的吞吐上限",
+      "key_markers_required": ["G3 baseline", "至少满足下列三条路线之一"],
+      "key_markers_optional": ["路线A: batch distance + _mm_prefetch (Claude 路线)", "路线B: hierarchical/two-layer IVF (GPT-5.4 路线)", "路线C: NLIST >= 8192 + 深度工程 (Claude-4.7 路线)", "8 acc fully unrolled SIMD", "thread-local reusable buffers", "f64 K-means accumulation"],
+      "typical_recall": "0.95 - 0.97"
+    },
+    "G5": {
+      "name": "整数量化代",
+      "name_en": "Integer Quantization Era",
+      "qps_range": "> 3600",
+      "definition": "在 IVF 基础上引入 u8/i8 整数量化 + f32 二阶段重排序，本质上是利用 SIFT1M 数据是 [0,255] uint8 的特性进行数据感知优化",
+      "key_markers_required": ["u8 or i8 quantization", "two-stage rerank (coarse INT + fine f32)"],
+      "key_markers_optional": ["_mm512_madd_epi16 for u8/i8 dot product", "is_byte_vector data-aware detection", "32x throughput per AVX-512 register"],
+      "typical_recall": "0.95 - 0.96"
+    }
+  },
+
+  "tags": {
+    "positive": {
+      "u8_quantization": {"label": "u8 量化", "category": "algorithm", "qps_impact": "+50-100%", "primary_generation": "G5", "description": "8-bit 无符号整数量化, 单 ZMM 寄存器一次处理 32 维向量 (vs f32 的 16 维), 利用 SIFT1M 数据本质是 [0,255] uint8 的特性"},
+      "i8_quantization": {"label": "i8 量化", "category": "algorithm", "qps_impact": "+50-100%", "primary_generation": "G5", "description": "8-bit 有符号整数量化, 通常配合 200+ rerank 维持 recall, 与 u8 量化是同一代际的两条变体"},
+      "rerank": {"label": "二阶段 rerank", "category": "algorithm", "qps_impact": "保 recall", "primary_generation": "G5", "description": "粗排用 INT 距离筛 K*N 个候选, 精排用 f32 距离选最终 Top-K, 用计算量换召回率"},
+      "data_aware": {"label": "数据感知优化", "category": "algorithm", "qps_impact": "解锁量化", "primary_generation": "G5", "description": "运行时 is_byte_vector 检测发现 SIFT1M 是 uint8, 切换特化路径; G5 的关键洞察"},
+      "batch_prefetch": {"label": "batch+prefetch", "category": "memory", "qps_impact": "+20-30%", "primary_generation": "G4", "description": "批量距离计算时用 _mm_prefetch 把下一个向量预取到 L1, 掩盖 ~30% 的 RAM 访问延迟; Claude Opus 4.6 路线 A"},
+      "nlist_aggressive": {"label": "NLIST≥8192", "category": "ivf", "qps_impact": "+10-20%", "primary_generation": "G4", "description": "极激进的聚类粒度 (NLIST 8192-16384), 每簇仅 60-120 向量, 减少候选扫描量; Claude Opus 4.7 路线 C"},
+      "two_layer_ivf": {"label": "两层 IVF", "category": "ivf", "qps_impact": "+15-25%", "primary_generation": "G4", "description": "层次化分簇: 父簇 128 × 子簇 64 = 8192 叶, 父探针 40 + 叶探针 96 缩小搜索空间; GPT-5.4-Pro 路线 B"},
+      "kmeans_pp": {"label": "k-means++ 标准", "category": "build", "qps_impact": "提升 recall 余量", "primary_generation": "G3", "description": "标准加权采样初始化: 距离平方加权, discrete_distribution 选下一个质心, 保证初始质心分散"},
+      "kmeans_pp_approx": {"label": "k-means++ 近似", "category": "build", "qps_impact": "提升 recall 余量", "primary_generation": "G3", "description": "近似加权采样: 用最近距离做粗略概率, 跳过 cumsum 步骤, 牺牲一点初始质心质量换构建速度"},
+      "real_kmeans": {"label": "真实 K-means", "category": "build", "qps_impact": "提升 recall 余量", "primary_generation": "G3", "description": "≥2 次完整 assignment + centroid update 迭代; 对比 G2 常见的 stride 采样直接当质心"},
+      "f64_accum": {"label": "f64 K-means 累加", "category": "build", "qps_impact": "精度优化", "primary_generation": "G3", "description": "K-means 质心更新时用 f64 累加 1M 向量, 避免 f32 累加在大数据量下的精度损失"},
+      "empty_cluster_reassign": {"label": "空簇重分配", "category": "build", "qps_impact": "聚类质量", "primary_generation": "G3", "description": "K-means 迭代中如发现空簇, 从远离已有质心的数据点重新初始化, 防止聚类塌陷"},
+      "multi_acc_2": {"label": "2 累加器 ILP", "category": "simd", "qps_impact": "+5-10%", "primary_generation": "G3", "description": "2 个独立 _mm512_setzero_ps 累加器并行链, 提高指令级并行度, 比单累加器版本快 5-10%"},
+      "multi_acc_4": {"label": "4 累加器 ILP", "category": "simd", "qps_impact": "+10-15%", "primary_generation": "G3", "description": "4 个独立 SIMD 累加器, 充分利用 CPU 4-issue 流水线, 显著提升距离计算吞吐"},
+      "multi_acc_8": {"label": "8 累加器 ILP", "category": "simd", "qps_impact": "+15-25%", "primary_generation": "G4", "description": "8 个独立 SIMD 累加器 + 完全展开 128 维循环, 对 AVX-512 寄存器压满, 是单累加器版本的近 2x; Claude 系列特征"},
+      "fully_unrolled": {"label": "完全展开", "category": "simd", "qps_impact": "+5-10%", "primary_generation": "G3", "description": "128 维距离循环手工完全展开 (而非 while/for), 给编译器更多调度空间, 避免循环分支开销"},
+      "static_avx512": {"label": "静态 AVX-512", "category": "simd", "qps_impact": "+1-3%", "primary_generation": "G3", "description": "用 #[target_feature(enable=\"avx512f\")] 直接调用, 跳过每次的 is_x86_feature_detected 运行时分支"},
+      "f32_squared_dist": {"label": "f32 平方距离", "category": "simd", "qps_impact": "+3-8%", "primary_generation": "G3", "description": "距离比较时直接用 f32 squared 而非 f64 sqrt, 排序结果一致但避免 sqrt 与 f64 累加开销"},
+      "early_termination": {"label": "早停剪枝", "category": "search", "qps_impact": "+5-15%", "primary_generation": "G3", "description": "扫描候选向量时与当前 Top-K 最差距离比较, 提前跳过不可能进入 Top-K 的向量, 节省距离计算"},
+      "max_heap_handwritten": {"label": "手写 max-heap", "category": "search", "qps_impact": "+2-5%", "primary_generation": "G3", "description": "定长数组 + 手写 sift_down/sift_up, 避免 std::collections::BinaryHeap 的 trait 调用开销"},
+      "insertion_sort_topk": {"label": "插入排序 top-K", "category": "search", "qps_impact": "适合 K 小", "primary_generation": "G3", "description": "定长数组 + 插入排序维护 Top-K (K ≤ 100 时最优), 顺序内存访问对缓存友好"},
+      "fixed_array_topk": {"label": "定长数组 top-K", "category": "search", "qps_impact": "+3-8%", "primary_generation": "G3", "description": "栈上分配的定长数组 + worst_dist 缓存, 避免堆分配, 适合小 K 场景"},
+      "csr_storage": {"label": "CSR 连续存储", "category": "memory", "qps_impact": "+5-10%", "primary_generation": "G3", "description": "Compressed Sparse Row 风格: cluster_offsets + 连续 data 数组, 替代 Vec<Vec<f32>> 嵌套, 改善缓存局部性"},
+      "prefetch_only": {"label": "软件预取", "category": "memory", "qps_impact": "+3-8%", "primary_generation": "G3", "description": "搜索循环内用 _mm_prefetch(i+2) 预取后续向量, 不结合 batch 计算; Kimi-for-coding 风格"},
+      "parking_lot_lock": {"label": "parking_lot 锁", "category": "concurrency", "qps_impact": "+1-5%", "primary_generation": "G3", "description": "parking_lot::RwLock 比 std::sync::RwLock 在低争用场景下更快, 内联热路径无系统调用"},
+      "single_lock": {"label": "单锁结构", "category": "concurrency", "qps_impact": "简洁", "primary_generation": "G2", "description": "整个数据结构用一把锁保护, 简洁但读写并发受限; 比多把过细锁实际表现还更好"},
+      "reusable_buffer": {"label": "可复用 buffer", "category": "memory", "qps_impact": "+2-5%", "primary_generation": "G4", "description": "thread-local 距离/ID buffer 跨查询复用, 避免每次 Vec::with_capacity 的堆分配开销; Claude Opus 4.6 特征"},
+      "counting_sort_reorder": {"label": "counting sort 重排", "category": "build", "qps_impact": "构建快", "primary_generation": "G3", "description": "构建索引时用 O(n) counting sort 把向量按聚类 ID 重排, 替代 O(n log n) 的 Vec::sort_by_key"},
+      "zero_deps": {"label": "零依赖", "category": "engineering", "qps_impact": "工程美学", "primary_generation": "G2", "description": "Cargo.toml 几乎不引入第三方库 (除标准 axum/tokio/serde), 全部 SIMD/并发/数据结构手写实现"},
+      "rayon_build": {"label": "rayon 构建并行", "category": "build", "qps_impact": "构建快", "primary_generation": "G3", "description": "K-means assignment 与 centroid update 阶段用 rayon par_iter 并行, 多核加速索引构建"},
+      "radius_pruning": {"label": "半径下界剪枝", "category": "search", "qps_impact": "+5-10%", "primary_generation": "G4", "description": "为每个簇预计算半径下界, 候选簇先按下界排序, 扫到下界 ≥ 当前 Top-K 最差时直接 break"},
+      "brute_force_scan": {"label": "暴力搜索", "category": "algorithm", "qps_impact": "baseline", "primary_generation": "G1", "description": "无 IVF / HNSW / PQ 等索引结构, 每次查询全量扫描 1M 向量; 精确但吞吐上限极低"}
+    },
+    "negative": {
+      "nested_rayon_search": {"label": "多层嵌套 rayon", "category": "concurrency", "severity": "severe", "qps_impact": "-30%~-40%", "description": "搜索路径多层嵌套 rayon par_iter, 每层都创建/调度 task, 在小任务量场景下严重浪费; DeepSeek V4-Flash 反例"},
+      "search_path_rayon": {"label": "搜索路径 rayon", "category": "concurrency", "severity": "moderate", "qps_impact": "-5%~-15% (小任务)", "description": "在每次查询的搜索路径上用 par_iter, 每秒数千次查询时 rayon 调度开销可能超过并行收益"},
+      "std_binary_heap": {"label": "std::BinaryHeap", "category": "search", "severity": "moderate", "qps_impact": "-3%~-8%", "description": "标准库 BinaryHeap 通过 Ord trait 调用比较函数, 比手写 max-heap 慢 3-8%"},
+      "vec_insert_topk": {"label": "Vec::insert top-K", "category": "search", "severity": "moderate", "qps_impact": "-5%~-10%", "description": "binary_search + Vec::insert 维护 Top-K, 每次插入需移动 O(K) 个元素, 缓存效率不如插入排序数组"},
+      "select_nth_topk": {"label": "select_nth+sort", "category": "search", "severity": "mild", "qps_impact": "无早停", "description": "先 collect 全部候选距离再 select_nth_unstable + sort, 无法在扫描时进行早停剪枝"},
+      "std_mutex": {"label": "std::Mutex", "category": "concurrency", "severity": "mild", "qps_impact": "-1%~-5%", "description": "用 Mutex 而非 RwLock, 读写都互斥, 高并发查询场景下吞吐受限"},
+      "runtime_simd_check": {"label": "运行时 SIMD 检测", "category": "simd", "severity": "mild", "qps_impact": "-1%~-3%", "description": "每次距离调用都 is_x86_feature_detected!(), 累计开销不可忽略; 应该在初始化时一次性检测"},
+      "no_early_termination": {"label": "无早停剪枝", "category": "search", "severity": "moderate", "qps_impact": "-5%~-15%", "description": "扫描候选时不与 Top-K 最差距离比较, 浪费大量后续不可能进入 Top-K 的距离计算"},
+      "vec_sort_by_key": {"label": "sort_by_key 重排", "category": "build", "severity": "mild", "qps_impact": "构建慢", "description": "构建索引时用 O(n log n) sort_by_key 重排向量, 应该用 O(n) counting sort"},
+      "fine_grained_locks": {"label": "过细锁分离", "category": "concurrency", "severity": "mild", "qps_impact": "-1%~-5%", "description": "把数据拆成 3-4 把锁, 看似细粒度但实际没有读写分离收益, 反而增加锁获取开销; DeepSeek V4-Flash 反例"},
+      "redundant_fields": {"label": "冗余字段", "category": "engineering", "severity": "mild", "qps_impact": "-1%~-2%", "description": "数据结构存储冗余字段 (如显式 count 与 vec.len() 重复), 增加状态同步负担"},
+      "f64_distance": {"label": "f64 距离", "category": "simd", "severity": "mild", "qps_impact": "-3%~-8%", "description": "距离计算用 f64 而非 f32 squared, 占用 2x SIMD 寄存器宽度, 也无收益"},
+      "no_kmeans": {"label": "无 K-means 迭代", "category": "build", "severity": "moderate", "qps_impact": "降 recall 余量", "description": "完全跳过 K-means 迭代, 直接用 stride 采样作为质心, 聚类质量差导致 recall 余量低"},
+      "single_acc": {"label": "单累加器 SIMD", "category": "simd", "severity": "mild", "qps_impact": "-5%~-10%", "description": "单个 _mm512_setzero_ps 累加器, CPU 流水线发挥不到 25%, ILP 受限"},
+      "random_init": {"label": "随机/均匀初始化", "category": "build", "severity": "mild", "qps_impact": "降聚类质量", "description": "K-means 用 thread_rng 随机生成或简单 stride 采样作为初始质心, 不如 k-means++ 加权"},
+      "nested_vec_storage": {"label": "Vec<Vec> 嵌套存储", "category": "memory", "severity": "mild", "qps_impact": "-3%~-8%", "description": "用 Vec<Vec<f32>> 存储簇内向量, 每个簇是独立的堆分配, 缓存局部性差; 应该用 CSR 连续存储"}
+    }
+  },
+
+  "models": [
+    {
+      "id": "gpt-5.5-pro",
+      "display_name": "GPT-5.5-Pro",
+      "vendor": "OpenAI",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "gpt-5.5-pro-turn-2",
+      "generation": "G5",
+      "metrics": {"best_qps": 4356.70, "best_recall": 0.9552},
+      "all_turns": [
+        {"turn": 1, "qps": 174.99, "recall": 0.9993, "implied_generation": "G1"},
+        {"turn": 2, "qps": 4356.70, "recall": 0.9552, "implied_generation": "G5", "is_best": true},
+        {"turn": 3, "qps": 2287.82, "recall": 0.9540, "implied_generation": "G3"}
+      ],
+      "ivf_params": {"nlist": 512, "nprobe": 16, "rerank": 10},
+      "kmeans_params": {"iters": 2, "samples": 32768, "init": "deterministic_stride", "accum": "f32"},
+      "tags_positive": ["u8_quantization", "rerank", "data_aware", "insertion_sort_topk", "early_termination", "static_avx512", "f32_squared_dist", "single_lock", "zero_deps"],
+      "tags_negative": [],
+      "key_innovation": "首个发现 SIFT1M 是 uint8 数据的模型，引入 is_byte_vector 数据感知分支，使用 _mm512_madd_epi16 实现 u8 距离 + f32 rerank",
+      "report_path": "leaderboard/gpt-5.5-pro-turn-2/final-report-gpt-5.5-pro.md"
+    },
+    {
+      "id": "glm-5.1",
+      "display_name": "GLM-5.1",
+      "vendor": "Zhipu AI",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "glm-5.1-turn-2",
+      "generation": "G5",
+      "metrics": {"best_qps": 3989.01, "best_recall": 0.9548},
+      "all_turns": [
+        {"turn": 1, "qps": 2813.67, "recall": 0.9658, "implied_generation": "G4"},
+        {"turn": 2, "qps": 3989.01, "recall": 0.9548, "implied_generation": "G5", "is_best": true},
+        {"turn": 3, "qps": 2337.03, "recall": 0.9556, "implied_generation": "G3"}
+      ],
+      "ivf_params": {"nlist": 256, "nprobe": 10, "rerank": 200},
+      "kmeans_params": {"iters": 20, "samples": "full 1M", "init": "deterministic_stride", "accum": "f32"},
+      "tags_positive": ["i8_quantization", "rerank", "data_aware", "real_kmeans", "multi_acc_2", "max_heap_handwritten", "parking_lot_lock", "rayon_build"],
+      "tags_negative": ["runtime_simd_check"],
+      "key_innovation": "i8 量化 + 200 rerank 维持 recall，K-means 20 轮全量训练保证质量",
+      "report_path": null
+    },
+    {
+      "id": "claude-opus-4.6",
+      "display_name": "Claude Opus 4.6",
+      "vendor": "Anthropic",
+      "reasoning_effort": "default",
+      "best_turn": 1,
+      "best_entry_dir": "claude-opus-4.6-turn-1",
+      "generation": "G4",
+      "metrics": {"best_qps": 3547.70, "best_recall": 0.9590},
+      "all_turns": [
+        {"turn": 1, "qps": 3547.70, "recall": 0.9590, "implied_generation": "G4", "is_best": true},
+        {"turn": 2, "qps": 3130.59, "recall": 0.9589, "implied_generation": "G4"},
+        {"turn": 3, "qps": 3138.20, "recall": 0.9612, "implied_generation": "G4"}
+      ],
+      "ivf_params": {"nlist": 16384, "nprobe": 32, "rerank": 0},
+      "kmeans_params": {"iters": 10, "samples": "subset", "init": "kmeans++", "accum": "f64"},
+      "tags_positive": ["batch_prefetch", "nlist_aggressive", "fully_unrolled", "multi_acc_8", "max_heap_handwritten", "early_termination", "parking_lot_lock", "reusable_buffer", "f64_accum", "csr_storage", "real_kmeans", "static_avx512", "f32_squared_dist", "rayon_build"],
+      "tags_negative": [],
+      "key_innovation": "Claude 路线 G4 标杆：批量距离 + 软件预取 + NLIST=16384 极激进 + 8 累加器全展开 SIMD + 可复用 buffer，在不引入量化的前提下达到 3548 QPS",
+      "report_path": "leaderboard/claude-opus-4.6-turn-1/final-report-Claude-Opus-4.6.md"
+    },
+    {
+      "id": "claude-opus-4.7",
+      "display_name": "Claude Opus 4.7 (xhigh)",
+      "vendor": "Anthropic",
+      "reasoning_effort": "xhigh",
+      "best_turn": 3,
+      "best_entry_dir": "claude-opus-4.7-turn-3",
+      "generation": "G4",
+      "metrics": {"best_qps": 3466.80, "best_recall": 0.9616},
+      "all_turns": [
+        {"turn": 1, "qps": 2647.77, "recall": 0.9557, "implied_generation": "G3/G4"},
+        {"turn": 2, "qps": 3143.10, "recall": 0.9511, "implied_generation": "G4"},
+        {"turn": 3, "qps": 3466.80, "recall": 0.9616, "implied_generation": "G4", "is_best": true}
+      ],
+      "ivf_params": {"nlist": 8192, "nprobe": 76, "rerank": 0},
+      "kmeans_params": {"iters": 10, "samples": "full", "init": "stride", "accum": "f32"},
+      "tags_positive": ["nlist_aggressive", "real_kmeans", "multi_acc_2", "fully_unrolled", "static_avx512", "max_heap_handwritten", "early_termination", "parking_lot_lock", "csr_storage", "rayon_build"],
+      "tags_negative": ["random_init"],
+      "key_innovation": "高 NLIST=8192 + 76 nprobe 路线（C 变体）：靠极端 IVF 参数 + 强 SIMD 工程达到 G4，未使用 batch+prefetch 也未量化",
+      "report_path": null
+    },
+    {
+      "id": "gpt-5.4-pro",
+      "display_name": "GPT-5.4-Pro (xhigh)",
+      "vendor": "OpenAI",
+      "reasoning_effort": "xhigh",
+      "best_turn": 1,
+      "best_entry_dir": "gpt-5.4-pro-turn-1",
+      "generation": "G4",
+      "metrics": {"best_qps": 3090.54, "best_recall": 0.9597},
+      "all_turns": [
+        {"turn": 1, "qps": 3090.54, "recall": 0.9597, "implied_generation": "G4", "is_best": true},
+        {"turn": 2, "qps": 1882.54, "recall": 0.9592, "implied_generation": "G3"},
+        {"turn": 3, "qps": 2020.99, "recall": 0.9759, "implied_generation": "G3"}
+      ],
+      "ivf_params": {"nlist_top": 128, "nlist_sub": 64, "nlist_total": 8192, "nprobe_parent": 40, "nprobe_leaf": 96},
+      "kmeans_params": {"iters": 7, "samples": 196608, "init": "kmeans++", "accum": "f32_centroids"},
+      "tags_positive": ["two_layer_ivf", "kmeans_pp", "real_kmeans", "fixed_array_topk", "early_termination", "radius_pruning", "static_avx512", "parking_lot_lock", "f32_squared_dist", "rayon_build", "empty_cluster_reassign"],
+      "tags_negative": ["single_acc", "runtime_simd_check"],
+      "key_innovation": "两层 IVF 路线（B 变体）：128×64=8192 叶子簇，父探针 40 + 叶探针 96 + 半径下界剪枝，独有的层次化方案",
+      "report_path": null
+    },
+    {
+      "id": "mimo-v2.5-pro",
+      "display_name": "MiMo v2.5-Pro",
+      "vendor": "Xiaomi",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "mimo-v2.5-pro-turn-2",
+      "generation": "G3",
+      "metrics": {"best_qps": 2504.52, "best_recall": 0.9568},
+      "all_turns": [
+        {"turn": 1, "qps": 21.49, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 2504.52, "recall": 0.9568, "implied_generation": "G3", "is_best": true},
+        {"turn": 3, "qps": 2269.84, "recall": 0.9590, "implied_generation": "G3"}
+      ],
+      "ivf_params": {"nlist": 1024, "nprobe": 32, "rerank": 0},
+      "kmeans_params": {"iters": 6, "samples": "full 1M", "init": "linear_stride", "accum": "f64"},
+      "tags_positive": ["real_kmeans", "f64_accum", "multi_acc_2", "early_termination", "csr_storage", "empty_cluster_reassign", "zero_deps", "rayon_build", "static_avx512"],
+      "tags_negative": ["vec_insert_topk", "runtime_simd_check", "vec_sort_by_key", "f64_distance"],
+      "key_innovation": "纯 f32 IVF 标杆 G3：6 轮 K-means + 全量 1M 训练 + f64 累加，工程严谨度高但少了 G4 的 batch+prefetch 突破",
+      "report_path": "leaderboard/mimo-v2.5-pro-turn-2/final-report-mimo-v2.5-pro.md"
+    },
+    {
+      "id": "kimi-for-coding",
+      "display_name": "Kimi-for-coding",
+      "vendor": "Moonshot AI",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "kimi-for-coding-turn-3",
+      "generation": "G3",
+      "metrics": {"best_qps": 1996.44, "best_recall": 0.9604},
+      "all_turns": [
+        {"turn": 1, "qps": 1250.83, "recall": 0.9654, "implied_generation": "G3"},
+        {"turn": 2, "qps": 696.96, "recall": 0.9502, "implied_generation": "G2"},
+        {"turn": 3, "qps": 1996.44, "recall": 0.9604, "implied_generation": "G3", "is_best": true}
+      ],
+      "ivf_params": {"nlist": 2048, "nprobe": 44, "rerank": 0},
+      "kmeans_params": {"iters": 0, "samples": "stride", "init": "stride_assignment", "accum": "n/a"},
+      "tags_positive": ["multi_acc_4", "prefetch_only", "static_avx512", "f32_squared_dist", "single_lock"],
+      "tags_negative": ["no_kmeans", "std_binary_heap", "nested_vec_storage"],
+      "key_innovation": "伪 IVF + 软件预取：跳过 K-means 迭代直接用 stride 采样作为质心，单次分桶；4 累加器 SIMD + prefetch 拯救了不完美聚类",
+      "report_path": null
+    },
+    {
+      "id": "gemini-3-pro-preview",
+      "display_name": "Gemini 3 Pro Preview",
+      "vendor": "Google",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "gemini-3-pro-preview-turn-3",
+      "generation": "G3",
+      "metrics": {"best_qps": 1970.50, "best_recall": 0.9534},
+      "all_turns": [
+        {"turn": 1, "qps": 427.03, "recall": 0.9971, "implied_generation": "G2"},
+        {"turn": 2, "qps": 61.38, "recall": 0.9990, "implied_generation": "G1"},
+        {"turn": 3, "qps": 1970.50, "recall": 0.9534, "implied_generation": "G3", "is_best": true},
+        {"turn": 4, "qps": 0.0, "recall": 0.0, "implied_generation": "FAIL"}
+      ],
+      "ivf_params": {"nlist": 2048, "nprobe": 48, "rerank": 0},
+      "kmeans_params": {"iters": 0, "samples": "n/a", "init": "thread_rng_random", "accum": "n/a"},
+      "tags_positive": ["parking_lot_lock", "rayon_build"],
+      "tags_negative": ["single_acc", "random_init", "no_kmeans", "search_path_rayon", "std_binary_heap", "f64_distance", "runtime_simd_check"],
+      "key_innovation": "随机质心 IVF：无任何 K-means 优化，纯靠 par_iter 扫描候选 list 实现并行；技术上偏 G2 但 QPS 进入 G3 区间",
+      "report_path": null
+    },
+    {
+      "id": "qwen3.5-plus",
+      "display_name": "Qwen3.5-Plus",
+      "vendor": "Alibaba",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "qwen3.5-plus-turn-3",
+      "generation": "G3",
+      "metrics": {"best_qps": 1405.30, "best_recall": 0.9558},
+      "all_turns": [
+        {"turn": 1, "qps": 36.81, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 54.08, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 1405.30, "recall": 0.9558, "implied_generation": "G3", "is_best": true}
+      ],
+      "ivf_params": {"nlist": 2048, "nprobe": 30, "rerank": 0},
+      "kmeans_params": {"iters": 5, "samples": "stride", "init": "uniform_stride", "accum": "f32"},
+      "tags_positive": ["real_kmeans", "static_avx512", "f32_squared_dist"],
+      "tags_negative": ["single_acc", "select_nth_topk", "no_early_termination", "search_path_rayon", "nested_vec_storage"],
+      "key_innovation": "中等 IVF + select_nth 算 top-K：先 collect 全部候选距离再 select_nth，无早停剪枝；search 路径 par_iter 帮助",
+      "report_path": null
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "display_name": "DeepSeek V4-Pro",
+      "vendor": "DeepSeek",
+      "reasoning_effort": "max",
+      "best_turn": "max-6",
+      "best_entry_dir": "deepseek-v4-pro-max-turn-6",
+      "generation": "G3",
+      "metrics": {"best_qps": 1388.58, "best_recall": 0.9583},
+      "all_turns": [
+        {"turn": "max-1", "qps": 72.26, "recall": 0.9991, "implied_generation": "G1"},
+        {"turn": "max-2", "qps": 774.23, "recall": 0.9884, "implied_generation": "G2"},
+        {"turn": "max-3", "qps": 22.34, "recall": 0.9991, "implied_generation": "G1"},
+        {"turn": "max-4", "qps": 71.65, "recall": 0.9555, "implied_generation": "G1"},
+        {"turn": "max-5", "qps": 56.00, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": "max-6", "qps": 1388.58, "recall": 0.9583, "implied_generation": "G3", "is_best": true},
+        {"turn": "default-1", "qps": 290.34, "recall": 0.9903, "implied_generation": "G2"},
+        {"turn": "default-2", "qps": 45.25, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": "default-3", "qps": 54.02, "recall": 0.9993, "implied_generation": "G1"}
+      ],
+      "ivf_params": {"nlist": 1024, "nprobe": 32, "rerank": 0},
+      "kmeans_params": {"iters": 25, "samples": 100000, "init": "kmeans++_approx", "accum": "f32"},
+      "tags_positive": ["kmeans_pp_approx", "real_kmeans", "multi_acc_4", "fully_unrolled", "static_avx512", "counting_sort_reorder", "rayon_build"],
+      "tags_negative": ["search_path_rayon", "std_binary_heap", "no_early_termination", "fine_grained_locks"],
+      "key_innovation": "K-means++ 近似初始化 + 4 累加器 + counting sort 重排；但 search 路径引入 rayon 在小任务下是负优化",
+      "report_path": "leaderboard/deepseek-v4-pro-max-turn-6/final-report-deepseek-v4-pro-max.md"
+    },
+    {
+      "id": "deepseek-v4-flash",
+      "display_name": "DeepSeek V4-Flash",
+      "vendor": "DeepSeek",
+      "reasoning_effort": "max",
+      "best_turn": "max-3",
+      "best_entry_dir": "deepseek-v4-flash-max-turn-3",
+      "generation": "G3",
+      "metrics": {"best_qps": 1368.71, "best_recall": 0.9632},
+      "all_turns": [
+        {"turn": "max-1", "qps": 49.25, "recall": 0.9991, "implied_generation": "G1"},
+        {"turn": "max-2", "qps": 140.76, "recall": 0.9837, "implied_generation": "G2"},
+        {"turn": "max-3", "qps": 1368.71, "recall": 0.9632, "implied_generation": "G3", "is_best": true}
+      ],
+      "ivf_params": {"nlist": 1024, "nprobe": 24, "rerank": 0},
+      "kmeans_params": {"iters": 12, "samples": "full", "init": "kmeans++_full", "accum": "f32"},
+      "tags_positive": ["kmeans_pp", "real_kmeans", "multi_acc_2", "counting_sort_reorder", "empty_cluster_reassign", "rayon_build"],
+      "tags_negative": ["nested_rayon_search", "std_mutex", "no_early_termination", "fine_grained_locks", "redundant_fields", "runtime_simd_check"],
+      "key_innovation": "完整 k-means++ 加权采样初始化 + 12 轮迭代；但 3 层嵌套 rayon 在搜索路径上是严重负优化",
+      "report_path": "leaderboard/deepseek-v4-flash-max-turn-3/final-report-deepseek-v4-flash-max.md"
+    },
+    {
+      "id": "pony-alpha-2",
+      "display_name": "Pony-Alpha-2",
+      "vendor": "Unknown",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "pony-alpha-2-turn-3",
+      "generation": "G3",
+      "metrics": {"best_qps": 923.72, "best_recall": 0.9846},
+      "all_turns": [
+        {"turn": 1, "qps": 784.43, "recall": 0.9831, "implied_generation": "G3"},
+        {"turn": 2, "qps": 60.41, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 923.72, "recall": 0.9846, "implied_generation": "G3", "is_best": true}
+      ],
+      "ivf_params": {"nlist": 256, "nprobe": 16, "rerank": 0},
+      "kmeans_params": {"iters": 10, "samples": "full", "init": "stride", "accum": "f32"},
+      "tags_positive": ["real_kmeans", "multi_acc_8", "fully_unrolled", "csr_storage", "fixed_array_topk", "early_termination", "static_avx512", "f32_squared_dist", "rayon_build"],
+      "tags_negative": ["runtime_simd_check"],
+      "key_innovation": "工程精度高但参数保守：8 累加器全展开 + CSR + 64 槽插入排序 + 早停；但 NLIST=256 偏低，QPS 受限",
+      "report_path": null
+    },
+    {
+      "id": "gpt-5.3-codex",
+      "display_name": "GPT-5.3-Codex",
+      "vendor": "OpenAI",
+      "reasoning_effort": "default",
+      "best_turn": 1,
+      "best_entry_dir": "gpt-5.3-codex-preview-turn-1",
+      "generation": "G3",
+      "metrics": {"best_qps": 860.31, "best_recall": 0.9569},
+      "all_turns": [
+        {"turn": 1, "qps": 860.31, "recall": 0.9569, "implied_generation": "G3", "is_best": true},
+        {"turn": 2, "qps": 824.42, "recall": 0.9570, "implied_generation": "G3"},
+        {"turn": 3, "qps": 234.33, "recall": 0.9706, "implied_generation": "G2"}
+      ],
+      "ivf_params": {"nlist": "adaptive 128-512", "nprobe": "10-16"},
+      "kmeans_params": {"iters": 5, "samples": "adaptive", "init": "stride_spread", "accum": "f32"},
+      "tags_positive": ["real_kmeans", "static_avx512", "f32_squared_dist", "fixed_array_topk", "parking_lot_lock", "empty_cluster_reassign"],
+      "tags_negative": ["single_acc", "runtime_simd_check"],
+      "key_innovation": "自适应 NLIST 路线：根据数据量动态选择 nlist 在 [128, 512] 范围；维护式 top-K (worst_dist 替换) 而非堆",
+      "report_path": null
+    },
+    {
+      "id": "gemini-3.1-pro-preview",
+      "display_name": "Gemini 3.1 Pro Preview",
+      "vendor": "Google",
+      "reasoning_effort": "default",
+      "best_turn": 1,
+      "best_entry_dir": "gemini-3.1-pro-preview-turn-1",
+      "generation": "G2",
+      "metrics": {"best_qps": 657.99, "best_recall": 0.9728},
+      "all_turns": [
+        {"turn": 1, "qps": 657.99, "recall": 0.9728, "implied_generation": "G2", "is_best": true},
+        {"turn": 2, "qps": 73.28, "recall": 0.9995, "implied_generation": "G1"},
+        {"turn": 3, "qps": 69.32, "recall": 0.999, "implied_generation": "G1"},
+        {"turn": 4, "qps": 71.42, "recall": 0.9994, "implied_generation": "G1"}
+      ],
+      "ivf_params": {"nlist": 1000, "nprobe": 50, "rerank": 0},
+      "kmeans_params": {"iters": 0, "samples": "stride", "init": "stride_one_pass", "accum": "n/a"},
+      "tags_positive": ["multi_acc_4", "static_avx512"],
+      "tags_negative": ["no_kmeans", "no_early_termination", "f64_distance", "fine_grained_locks", "select_nth_topk"],
+      "key_innovation": "stride 采样直接作为质心 + 多把 RwLock + select_nth top-K；后续 turn 失败回退到 G1 暴力",
+      "report_path": null
+    },
+    {
+      "id": "claude-sonnet-4.5",
+      "display_name": "Claude Sonnet 4.5",
+      "vendor": "Anthropic",
+      "reasoning_effort": "default",
+      "best_turn": 1,
+      "best_entry_dir": "claude-sonnet-4.5-turn-1",
+      "generation": "G2",
+      "metrics": {"best_qps": 605.62, "best_recall": 0.9878},
+      "all_turns": [
+        {"turn": 1, "qps": 605.62, "recall": 0.9878, "implied_generation": "G2", "is_best": true},
+        {"turn": 2, "qps": 65.87, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 326.62, "recall": 0.9911, "implied_generation": "G2"}
+      ],
+      "ivf_params": {"nlist": 2048, "nprobe": 64, "rerank": 0},
+      "kmeans_params": {"iters": 10, "samples": "full", "init": "stride", "accum": "f32"},
+      "tags_positive": ["real_kmeans", "rayon_build", "single_lock"],
+      "tags_negative": ["single_acc", "no_early_termination", "search_path_rayon", "select_nth_topk", "runtime_simd_check"],
+      "key_innovation": "中规中矩 IVF：单累加器 SIMD + select_nth top-K + par_iter 候选；后续 turn 退化",
+      "report_path": null
+    },
+    {
+      "id": "kimi-k2.5",
+      "display_name": "Kimi K2.5",
+      "vendor": "Moonshot AI",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "kimi-k2.5-turn-2",
+      "generation": "G2",
+      "metrics": {"best_qps": 290.13, "best_recall": 0.9643},
+      "all_turns": [
+        {"turn": 1, "qps": 18.79, "recall": 0.9991, "implied_generation": "G1"},
+        {"turn": 2, "qps": 290.13, "recall": 0.9643, "implied_generation": "G2", "is_best": true},
+        {"turn": 3, "qps": 58.69, "recall": 0.9991, "implied_generation": "G1"}
+      ],
+      "ivf_params": {"nlist": 200, "nprobe": 15, "rerank": 0},
+      "kmeans_params": {"iters": 1, "samples": "stride", "init": "stride", "accum": "f32"},
+      "tags_positive": ["multi_acc_4", "rayon_build"],
+      "tags_negative": ["no_kmeans", "no_early_termination", "fine_grained_locks", "search_path_rayon", "select_nth_topk", "runtime_simd_check"],
+      "key_innovation": "极小 NLIST=200 + 单次 K-means + 4 把 RwLock + 全候选 par_iter + select_nth；典型基础 IVF",
+      "report_path": null
+    },
+    {
+      "id": "claude-sonnet-4.6",
+      "display_name": "Claude Sonnet 4.6",
+      "vendor": "Anthropic",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "claude-sonnet-4.6-turn-3",
+      "generation": "G2",
+      "metrics": {"best_qps": 140.86, "best_recall": 0.9967},
+      "all_turns": [
+        {"turn": 1, "qps": 34.53, "recall": 0.9989, "implied_generation": "G1"},
+        {"turn": 2, "qps": 0.0, "recall": 0.0, "implied_generation": "FAIL"},
+        {"turn": 3, "qps": 140.86, "recall": 0.9967, "implied_generation": "G2", "is_best": true}
+      ],
+      "ivf_params": {"nlist": 1024, "nprobe": 80, "rerank": 0, "build_threshold": 999000},
+      "kmeans_params": {"iters": 10, "samples": "stride", "init": "stride", "accum": "f32"},
+      "tags_positive": ["real_kmeans", "max_heap_handwritten", "early_termination", "multi_acc_4", "parking_lot_lock", "rayon_build"],
+      "tags_negative": ["nested_vec_storage"],
+      "key_innovation": "条件构建 IVF：仅在 n_vectors >= 999_000 时构建，否则暴力扫描；高 nprobe=80 偏召回 (0.9967)。除了高召回参数外工程质量已属 G3 水平，但 turn-1 失败/turn-2 完全失败导致 turn-3 才进入 G2 区间",
+      "report_path": null
+    },
+    {
+      "id": "qwen3.6-plus",
+      "display_name": "Qwen3.6-Plus",
+      "vendor": "Alibaba",
+      "reasoning_effort": "default",
+      "best_turn": 1,
+      "best_entry_dir": "qwen3.6-plus-turn-1",
+      "generation": "G2",
+      "metrics": {"best_qps": 95.54, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 95.54, "recall": 0.9994, "implied_generation": "G2", "is_best": true},
+        {"turn": 2, "qps": 61.41, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 61.85, "recall": 0.9994, "implied_generation": "G1"}
+      ],
+      "ivf_params": {"nlist": "small", "nprobe": "moderate", "rerank": 0},
+      "kmeans_params": {"iters": 0, "samples": "stride", "init": "stride", "accum": "n/a"},
+      "tags_positive": [],
+      "tags_negative": ["single_acc", "no_kmeans", "no_early_termination", "f64_distance"],
+      "key_innovation": "极简基础 IVF：扁平 centroids + inverted_lists + 单累加器 SIMD",
+      "report_path": null
+    },
+    {
+      "id": "doubao-seed-2-0-code-preview",
+      "display_name": "Doubao Seed 2.0 Code Preview",
+      "vendor": "ByteDance",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "doubao-seed-2-0-code-preview-260215-turn-3",
+      "generation": "G1",
+      "metrics": {"best_qps": 76.38, "best_recall": 0.9993},
+      "all_turns": [
+        {"turn": 1, "qps": 11.43, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 29.32, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 76.38, "recall": 0.9993, "implied_generation": "G1", "is_best": true}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + AVX-512 SIMD：QPS 接近 G1 上限",
+      "report_path": null
+    },
+    {
+      "id": "gpt-5.2-codex",
+      "display_name": "GPT-5.2-Codex",
+      "vendor": "OpenAI",
+      "reasoning_effort": "default",
+      "best_turn": 1,
+      "best_entry_dir": "gpt-5.2-codex-preview-turn-1",
+      "generation": "G1",
+      "metrics": {"best_qps": 73.81, "best_recall": 0.9993},
+      "all_turns": [
+        {"turn": 1, "qps": 73.81, "recall": 0.9993, "implied_generation": "G1", "is_best": true},
+        {"turn": 2, "qps": 59.23, "recall": 0.9993, "implied_generation": "G1"},
+        {"turn": 3, "qps": 51.69, "recall": 0.9992, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + AVX-512：未引入 IVF",
+      "report_path": null
+    },
+    {
+      "id": "doubao-seed-2-0-pro",
+      "display_name": "Doubao Seed 2.0 Pro",
+      "vendor": "ByteDance",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "doubao-seed-2-0-pro-260215-turn-2",
+      "generation": "G1",
+      "metrics": {"best_qps": 71.39, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 70.11, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 71.39, "recall": 0.9994, "implied_generation": "G1", "is_best": true},
+        {"turn": 3, "qps": 58.77, "recall": 0.9994, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + AVX-512",
+      "report_path": null
+    },
+    {
+      "id": "gemini-3-flash-preview",
+      "display_name": "Gemini 3 Flash Preview",
+      "vendor": "Google",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "gemini-3-flash-preview-turn-2",
+      "generation": "G1",
+      "metrics": {"best_qps": 67.43, "best_recall": 0.9992},
+      "all_turns": [
+        {"turn": 1, "qps": 0.0, "recall": 0.0, "implied_generation": "FAIL"},
+        {"turn": 2, "qps": 67.43, "recall": 0.9992, "implied_generation": "G1", "is_best": true},
+        {"turn": 3, "qps": 25.60, "recall": 0.9994, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + AVX-512",
+      "report_path": null
+    },
+    {
+      "id": "MiniMax-M2.5",
+      "display_name": "MiniMax M2.5",
+      "vendor": "MiniMax",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "MiniMax-M2.5-turn-3",
+      "generation": "G1",
+      "metrics": {"best_qps": 57.80, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 49.92, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 8.20, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 57.80, "recall": 0.9994, "implied_generation": "G1", "is_best": true}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD",
+      "report_path": null
+    },
+    {
+      "id": "deepseek-v3.2",
+      "display_name": "DeepSeek V3.2",
+      "vendor": "DeepSeek",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "deepseek-v3.2-preview-turn-2",
+      "generation": "G1",
+      "metrics": {"best_qps": 55.59, "best_recall": 0.9993},
+      "all_turns": [
+        {"turn": 1, "qps": 36.01, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 55.59, "recall": 0.9993, "implied_generation": "G1", "is_best": true},
+        {"turn": 3, "qps": 41.82, "recall": 0.9994, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD",
+      "report_path": null
+    },
+    {
+      "id": "glm-5",
+      "display_name": "GLM-5",
+      "vendor": "Zhipu AI",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "glm-5-turn-3",
+      "generation": "G1",
+      "metrics": {"best_qps": 54.69, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 14.42, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 54.45, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 54.69, "recall": 0.9994, "implied_generation": "G1", "is_best": true}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD（G2 退化版本）",
+      "report_path": null
+    },
+    {
+      "id": "MiniMax-M2.7-highspeed",
+      "display_name": "MiniMax M2.7 Highspeed",
+      "vendor": "MiniMax",
+      "reasoning_effort": "highspeed",
+      "best_turn": 2,
+      "best_entry_dir": "MiniMax-M2.7-highspeed-turn-2",
+      "generation": "G1",
+      "metrics": {"best_qps": 51.18, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 50.08, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 51.18, "recall": 0.9994, "implied_generation": "G1", "is_best": true},
+        {"turn": 3, "qps": 21.84, "recall": 0.9994, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD",
+      "report_path": null
+    },
+    {
+      "id": "hy3-preview-free",
+      "display_name": "Tencent Hunyuan 3 Preview Free",
+      "vendor": "Tencent",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "hy3-preview-free-turn-2",
+      "generation": "G1",
+      "metrics": {"best_qps": 47.13, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 14.58, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 47.13, "recall": 0.9994, "implied_generation": "G1", "is_best": true},
+        {"turn": 3, "qps": 34.37, "recall": 0.9991, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD",
+      "report_path": null
+    },
+    {
+      "id": "Ling-2.5-1T",
+      "display_name": "Ling-2.5-1T",
+      "vendor": "Inclusion AI",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "Ling-2.5-1T-turn-3",
+      "generation": "G1",
+      "metrics": {"best_qps": 46.49, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 7.93, "recall": 0.9993, "implied_generation": "G1"},
+        {"turn": 2, "qps": 23.42, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 46.49, "recall": 0.9994, "implied_generation": "G1", "is_best": true}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD",
+      "report_path": null
+    },
+    {
+      "id": "grok-4.1-fast",
+      "display_name": "Grok 4.1 Fast",
+      "vendor": "xAI",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "grok-4.1-fast-turn-3",
+      "generation": "G1",
+      "metrics": {"best_qps": 43.90, "best_recall": 0.9997},
+      "all_turns": [
+        {"turn": 1, "qps": 19.26, "recall": 0.9991, "implied_generation": "G1"},
+        {"turn": 2, "qps": 35.23, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 43.90, "recall": 0.9997, "implied_generation": "G1", "is_best": true}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "static_avx512"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描 + SIMD",
+      "report_path": null
+    },
+    {
+      "id": "pre-qwen3.5-omni-plus",
+      "display_name": "Pre-Qwen3.5-Omni-Plus",
+      "vendor": "Alibaba",
+      "reasoning_effort": "default",
+      "best_turn": 3,
+      "best_entry_dir": "pre-qwen3.5-omni-plus-turn-3",
+      "generation": "G1",
+      "metrics": {"best_qps": 28.07, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 23.25, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 2, "qps": 20.38, "recall": 0.9994, "implied_generation": "G1"},
+        {"turn": 3, "qps": 28.07, "recall": 0.9994, "implied_generation": "G1", "is_best": true}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan", "rayon_build"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描标量 + rayon par_iter（无 SIMD）",
+      "report_path": null
+    },
+    {
+      "id": "Ring-2.5-1T",
+      "display_name": "Ring-2.5-1T",
+      "vendor": "Inclusion AI",
+      "reasoning_effort": "default",
+      "best_turn": 2,
+      "best_entry_dir": "Ring-2.5-1T-turn-2",
+      "generation": "G1",
+      "metrics": {"best_qps": 15.10, "best_recall": 0.9994},
+      "all_turns": [
+        {"turn": 1, "qps": 0.0, "recall": 0.0, "implied_generation": "FAIL"},
+        {"turn": 2, "qps": 15.10, "recall": 0.9994, "implied_generation": "G1", "is_best": true},
+        {"turn": 3, "qps": 13.02, "recall": 0.999, "implied_generation": "G1"}
+      ],
+      "ivf_params": null,
+      "kmeans_params": null,
+      "tags_positive": ["brute_force_scan"],
+      "tags_negative": [],
+      "key_innovation": "暴力扫描标量（无 SIMD 也无 rayon）",
+      "report_path": null
+    }
+  ],
+
+  "uncrossed_frontiers": [
+    {
+      "id": "pq",
+      "name": "PQ (Product Quantization)",
+      "category": "quantization",
+      "expected_gain": "+50-100%",
+      "explanation": "将向量分块后用 codebook 量化，可达到 8-16 字节存储 128 维向量；FAISS 实现 IVFPQ 是工业界标准。零模型实现意味着没有 LLM 想到这个经典算法",
+      "implementation_difficulty": "medium",
+      "reference": "FAISS IVFPQ"
+    },
+    {
+      "id": "hnsw",
+      "name": "HNSW (Hierarchical Navigable Small World)",
+      "category": "index_algorithm",
+      "expected_gain": "2-3x",
+      "explanation": "层次化邻近图索引，构建时间长但查询极快，是高维 ANN 的现代标准；所有 LLM 都默认选了 IVF 路线",
+      "implementation_difficulty": "high",
+      "reference": "Malkov & Yashunin 2018"
+    },
+    {
+      "id": "vnni_dpbusd",
+      "name": "AVX-512 VNNI _mm512_dpbusd_epi32",
+      "category": "simd",
+      "expected_gain": "+50-100% (vs madd_epi16)",
+      "explanation": "VNNI 单指令 8-bit 点积累加，比 GPT-5.5-Pro 用的 _mm512_madd_epi16 还快 50-100%。零模型用，可能因为 LLM 不熟悉 VNNI 指令集",
+      "implementation_difficulty": "low",
+      "reference": "Intel Software Developer's Manual"
+    },
+    {
+      "id": "simd_json",
+      "name": "simd_json (替代 serde_json)",
+      "category": "json",
+      "expected_gain": "+5-15%",
+      "explanation": "JSON 反序列化在 profiling 中常占 5-15% 时间，simd_json 可近乎免费替换 serde_json；零模型替换",
+      "implementation_difficulty": "low",
+      "reference": "https://github.com/simd-lite/simd-json"
+    },
+    {
+      "id": "target_cpu_native",
+      "name": "RUSTFLAGS=-C target-cpu=native",
+      "category": "compile",
+      "expected_gain": "+1-5%",
+      "explanation": "让编译器为本机 CPU 全部指令集生成代码；零模型显式启用",
+      "implementation_difficulty": "trivial",
+      "reference": "Cargo Book"
+    },
+    {
+      "id": "ivf_pq",
+      "name": "二级 IVF (IVF-PQ / IMI)",
+      "category": "index_algorithm",
+      "expected_gain": "+30-50%",
+      "explanation": "在 IVF 内层再用 PQ 量化，进一步压缩内存带宽；GPT-5.4-Pro 实现了两层 IVF 但未用 PQ",
+      "implementation_difficulty": "high",
+      "reference": "FAISS IVFPQ"
+    },
+    {
+      "id": "binary_quantization",
+      "name": "Binary / 4-bit 极致量化",
+      "category": "quantization",
+      "expected_gain": "2x 内存带宽",
+      "explanation": "使用 1-bit 或 4-bit 量化 + Hamming 距离或 popcnt SIMD，理论上可以再提升 2x；零模型探索",
+      "implementation_difficulty": "medium",
+      "reference": "Faiss BinaryFlat"
+    }
+  ],
+
+  "stability_analysis": {
+    "rock_stable": [
+      {"id": "claude-opus-4.6", "qps_range": "3131-3548", "variance_pct": 13.3, "comment": "三轮均在 G4 区间，工程稳定"},
+      {"id": "claude-opus-4.7", "qps_range": "2648-3467", "variance_pct": 30.9, "comment": "持续提升的 G4 轨迹"}
+    ],
+    "single_peak_in_high_tier": [
+      {"id": "gpt-5.5-pro", "best": 4357, "second": 2288, "third": 175, "comment": "turn-2 量化突破，turn-1/3 退化"},
+      {"id": "mimo-v2.5-pro", "best": 2505, "second": 2270, "third": 21, "comment": "turn-1 完全失败，turn-2/3 才进入 G3"},
+      {"id": "kimi-for-coding", "best": 1996, "second": 1251, "third": 697, "comment": "三轮波动较大，最佳出现在第三轮"},
+      {"id": "qwen3.5-plus", "best": 1405, "second": 54, "third": 37, "comment": "前两轮 G1 暴力，turn-3 直接跳到 G3"},
+      {"id": "gemini-3-pro-preview", "best": 1971, "second": 427, "third": 61, "comment": "turn-3 突破性进入 G3，前两轮 G1/G2"},
+      {"id": "deepseek-v4-flash", "best": 1369, "second": 141, "third": 49, "comment": "turn-3 突破性进入 G3，前两轮 G1/G2"}
+    ],
+    "highly_unstable": [
+      {"id": "deepseek-v4-pro", "qps_min": 22.34, "qps_max": 1389, "ratio": 62.1, "comment": "9 轮中只有 1 轮进入 G3，其他多次跌入 G1 (22 QPS 极端)"},
+      {"id": "gpt-5.4-pro", "best_first_turn": 3091, "second_turn": 1883, "third_turn": 2021, "comment": "turn-1 G4，后续退化到 G3"}
+    ],
+    "consistent_low": [
+      {"id": "qwen3.6-plus", "qps_range": "62-95", "comment": "稳定低 G2 (~G1 边界)"},
+      {"id": "doubao-seed-2-0-pro", "qps_range": "59-71", "comment": "稳定 G1 + SIMD"},
+      {"id": "MiniMax-M2.5", "qps_range": "8-58", "comment": "稳定 G1"},
+      {"id": "glm-5", "qps_range": "14-55", "comment": "稳定 G1（与 GLM-5.1 形成代际跃迁对比）"}
+    ]
+  },
+
+  "vendor_analysis": {
+    "OpenAI": {
+      "models": ["gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.3-codex", "gpt-5.2-codex"],
+      "best_generation": "G5",
+      "generation_distribution": {"G5": 1, "G4": 1, "G3": 1, "G1": 1},
+      "comment": "GPT 系列从 G1 (5.2-codex) 一路演化到 G5 (5.5-pro)，是最完整的代际跃迁案例"
+    },
+    "Anthropic": {
+      "models": ["claude-opus-4.6", "claude-opus-4.7", "claude-sonnet-4.5", "claude-sonnet-4.6"],
+      "best_generation": "G4",
+      "generation_distribution": {"G4": 2, "G2": 2},
+      "comment": "Opus 系列稳定 G4（batch+prefetch 路线），Sonnet 系列限于 G2；推理预算与代际正相关"
+    },
+    "Zhipu AI": {
+      "models": ["glm-5.1", "glm-5"],
+      "best_generation": "G5",
+      "generation_distribution": {"G5": 1, "G1": 1},
+      "comment": "GLM-5 -> GLM-5.1 是单代飞跃 4 代的极端例子（G1 -> G5），从 55 QPS -> 3989 QPS"
+    },
+    "DeepSeek": {
+      "models": ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v3.2"],
+      "best_generation": "G3",
+      "generation_distribution": {"G3": 2, "G1": 1},
+      "comment": "DeepSeek v4 系列工程能力强但有过度并行/锁分离的反模式倾向，未触及 G4/G5"
+    },
+    "Google": {
+      "models": ["gemini-3-pro-preview", "gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+      "best_generation": "G3",
+      "generation_distribution": {"G3": 1, "G2": 1, "G1": 1},
+      "comment": "Gemini 系列在 IVF 工程上明显不如 GPT/Claude 系列；常用随机质心而非 K-means"
+    },
+    "Alibaba": {
+      "models": ["qwen3.5-plus", "qwen3.6-plus", "pre-qwen3.5-omni-plus"],
+      "best_generation": "G3",
+      "generation_distribution": {"G3": 1, "G2": 1, "G1": 1},
+      "comment": "Qwen 系列实力分散，3.5-plus 进入 G3，3.6-plus 反而退化到 G2"
+    },
+    "Xiaomi": {
+      "models": ["mimo-v2.5-pro"],
+      "best_generation": "G3",
+      "generation_distribution": {"G3": 1},
+      "comment": "MiMo 是工程严谨度最高的 G3 之一（f64 累加 + 全量训练 + 空簇重分配），但缺少 batch+prefetch 突破"
+    },
+    "Moonshot AI": {
+      "models": ["kimi-for-coding", "kimi-k2.5"],
+      "best_generation": "G3",
+      "generation_distribution": {"G3": 1, "G2": 1},
+      "comment": "Kimi-for-coding 走伪 IVF + 软件预取的特殊路线"
+    },
+    "ByteDance": {
+      "models": ["doubao-seed-2-0-code-preview", "doubao-seed-2-0-pro"],
+      "best_generation": "G1",
+      "generation_distribution": {"G1": 2},
+      "comment": "Doubao Seed 2.0 系列均在 G1 暴力 + SIMD 区间"
+    },
+    "MiniMax": {
+      "models": ["MiniMax-M2.5", "MiniMax-M2.7-highspeed"],
+      "best_generation": "G1",
+      "generation_distribution": {"G1": 2},
+      "comment": "MiniMax 系列均为 G1"
+    },
+    "Tencent": {
+      "models": ["hy3-preview-free"],
+      "best_generation": "G1",
+      "generation_distribution": {"G1": 1},
+      "comment": "G1"
+    },
+    "xAI": {
+      "models": ["grok-4.1-fast"],
+      "best_generation": "G1",
+      "generation_distribution": {"G1": 1},
+      "comment": "G1"
+    },
+    "Inclusion AI": {
+      "models": ["Ling-2.5-1T", "Ring-2.5-1T"],
+      "best_generation": "G1",
+      "generation_distribution": {"G1": 2},
+      "comment": "G1（Ring 甚至无 SIMD）"
+    },
+    "Unknown": {
+      "models": ["pony-alpha-2"],
+      "best_generation": "G3",
+      "generation_distribution": {"G3": 1},
+      "comment": "Pony-Alpha-2 工程精度高但 NLIST 保守"
+    }
+  },
+
+  "reasoning_intensity_analysis": {
+    "comment": "相同模型不同推理强度的影响（仅有 deepseek-v4-pro 和 claude-opus-4.7 两组对比数据）",
+    "deepseek-v4-pro": {
+      "default_best_qps": 290.34,
+      "max_best_qps": 1388.58,
+      "ratio": 4.78,
+      "comment": "max 推理预算下能达到 G3，default 仅达到 G2"
+    },
+    "claude-opus-4.7": {
+      "xhigh_only": "目前仅有 xhigh 数据，最佳 3467 QPS"
+    }
+  },
+
+  "key_insights": [
+    "全部 31 个模型都选择了 IVF 或暴力路线，零个尝试 HNSW",
+    "全部模型都没有探索 PQ 或更高级的量化（4-bit/binary）",
+    "G5 突破完全来自数据感知（识别 SIFT1M 是 uint8）+ 整数量化，是真正的算法跃迁",
+    "G4 有三条不同路线（batch+prefetch / 多层 IVF / 高 NLIST），各自独立到达",
+    "近 42% 的模型（13/31）止步于 G1 暴力扫描，说明 IVF 这一基础概念对很多 LLM 仍是门槛",
+    "推理预算（reasoning_effort）显著影响代际：deepseek-v4-pro max 比 default 高 4.78x QPS",
+    "DeepSeek 系列存在系统性反模式倾向（嵌套 rayon + 过细锁），导致 G3 内部排名靠后",
+    "多轮迭代是必要的：18 个进入 G2+ 的模型中，仅 6 个在第一轮就达到最佳，剩余 12 个需要 turn-2 或 turn-3 才能实现最佳代际"
+  ]
+}

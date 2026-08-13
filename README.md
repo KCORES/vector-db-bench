@@ -29,6 +29,17 @@ MODEL_ID={model_name} \
 bash scripts/run_eval.sh 
 ```
 
+如需自定义 User-Agent 请求头，可添加 `USER_AGENT` 环境变量：
+
+```bash
+USER_AGENT="MyCustomAgent/1.0" \
+MODEL_NAME={model_name} \
+API_URL={api_address} \
+API_KEY={your_api_key} \
+MODEL_ID={model_name} \
+bash scripts/run_eval.sh
+```
+
 详细使用说明见 [USAGE.md](USAGE.md)。
 
 如果显式设置了 `REASONING_EFFORT`，且当前 `THINKING_MODE` 支持 effort 风格推理参数，排行榜显示名、结果文件名以及重建 leaderboard 时读取到的模型名会自动追加后缀，例如 `gpt-5.4-pro(xhigh)`。

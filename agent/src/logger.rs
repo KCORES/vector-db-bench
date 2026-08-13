@@ -18,6 +18,7 @@ pub enum LogEvent<'a> {
         model: &'a str,
         work_dir: &'a str,
         thinking_mode: &'a str,
+        reasoning_effort: &'a str,
         timestamp: String,
     },
     #[serde(rename = "llm_request")]
@@ -112,11 +113,12 @@ impl AgentLogger {
     }
 
     /// Log session start.
-    pub fn log_session_start(&mut self, model: &str, work_dir: &str, thinking_mode: &str) {
+    pub fn log_session_start(&mut self, model: &str, work_dir: &str, thinking_mode: &str, reasoning_effort: &str) {
         self.log(&LogEvent::SessionStart {
             model,
             work_dir,
             thinking_mode,
+            reasoning_effort,
             timestamp: Utc::now().to_rfc3339(),
         });
     }
@@ -243,7 +245,7 @@ mod tests {
     fn test_session_start_writes_jsonl() {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
-        logger.log_session_start("gpt-4o", "/tmp/work", "false");
+        logger.log_session_start("gpt-4o", "/tmp/work", "false", "medium");
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = content.trim().lines().collect();
@@ -252,6 +254,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(v["event"], "session_start");
         assert_eq!(v["model"], "gpt-4o");
+        assert_eq!(v["reasoning_effort"], "medium");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -259,7 +262,7 @@ mod tests {
     fn test_multiple_events_append() {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
-        logger.log_session_start("test", "/tmp", "false");
+        logger.log_session_start("test", "/tmp", "false", "medium");
         logger.log_llm_request(3);
         logger.log_llm_response(true, 2, None, None, 150);
         logger.log_tool_call(1, "read_file", r#"{"path":"a.rs"}"#, "call_1");

@@ -26,6 +26,10 @@ struct Args {
     #[arg(long, required_unless_present = "validate_perf")]
     api_key: Option<String>,
 
+    /// User-Agent header for API requests
+    #[arg(long, env = "USER_AGENT")]
+    user_agent: Option<String>,
+
     /// Model name to use
     #[arg(long, required_unless_present = "validate_perf")]
     model: Option<String>,
@@ -45,12 +49,12 @@ struct Args {
 
     /// Enable model thinking/reasoning mode.
     /// Values: "false" (default), "true"/"openai", "kimi", "gemini",
-    /// "reasoning"/"openai-reasoning", "doubao"
+    /// "reasoning"/"openai-reasoning", "doubao", "deepseek"
     #[arg(long, default_value = "false")]
     thinking_mode: String,
 
     /// Reasoning effort level for models that support configurable reasoning depth.
-    /// Common values include: "minimal", "low", "medium", "high", "xhigh".
+    /// Common values include: "minimal", "low", "medium", "high", "xhigh", "max".
     /// Only used by thinking modes that send an effort-style reasoning field.
     #[arg(long, default_value = "medium")]
     reasoning_effort: String,
@@ -211,6 +215,14 @@ fn build_thinking_extra(
         "doubao" => {
             extra.insert("reasoning_effort".to_string(), serde_json::json!(reasoning_effort));
         }
+        "deepseek" => {
+            // DeepSeek requires both thinking toggle and reasoning_effort
+            extra.insert(
+                "thinking".to_string(),
+                serde_json::json!({"type": "enabled"}),
+            );
+            extra.insert("reasoning_effort".to_string(), serde_json::json!(reasoning_effort));
+        }
         _ => {} // "false" or anything else — no extra fields
     }
     extra
@@ -222,6 +234,7 @@ async fn call_llm(
     client: &reqwest::Client,
     api_url: &str,
     api_key: &str,
+    user_agent: Option<&str>,
     model: &str,
     messages: &[ChatMessage],
     tools: &[serde_json::Value],
@@ -267,10 +280,16 @@ async fn call_llm(
             tokio::time::sleep(backoff).await;
         }
 
-        let response = client
+        let mut request = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+        
+        if let Some(ua) = user_agent {
+            request = request.header("User-Agent", ua);
+        }
+        
+        let response = request
             .json(&request_body)
             .send()
             .await;
@@ -442,8 +461,17 @@ fn build_tool_result_message(tool_call_id: &str, result: &ToolResult) -> ChatMes
 // ─── Eval log ────────────────────────────────────────────────────────────────
 
 /// Save the evaluation log to a JSON file.
-fn save_eval_log(work_dir: &Path, state: &AgentState) {
+fn save_eval_log(
+    work_dir: &Path,
+    state: &AgentState,
+    model_name: &str,
+    thinking_mode: &str,
+    reasoning_effort: &str,
+) {
     let log = serde_json::json!({
+        "model_name": model_name,
+        "thinking_mode": thinking_mode,
+        "reasoning_effort": reasoning_effort,
         "tool_calls_used": state.tool_calls_used,
         "tool_calls_total": state.tool_calls_total,
         "call_log": state.call_log,
@@ -468,6 +496,12 @@ struct SessionContext {
     /// Metadata
     tool_calls_used: u32,
     tool_calls_total: u32,
+    #[serde(default)]
+    model_name: String,
+    #[serde(default)]
+    thinking_mode: String,
+    #[serde(default)]
+    reasoning_effort: String,
     /// Conversation messages (the full LLM context window)
     messages: Vec<ChatMessage>,
     /// Best benchmark seen so far
@@ -485,10 +519,16 @@ fn save_session_context(
     work_dir: &Path,
     messages: &[ChatMessage],
     state: &AgentState,
+    model_name: &str,
+    thinking_mode: &str,
+    reasoning_effort: &str,
 ) {
     let ctx = SessionContext {
         tool_calls_used: state.tool_calls_used,
         tool_calls_total: state.tool_calls_total,
+        model_name: model_name.to_string(),
+        thinking_mode: thinking_mode.to_string(),
+        reasoning_effort: reasoning_effort.to_string(),
         messages: messages.to_vec(),
         last_benchmark: state.last_benchmark.clone(),
         best_benchmark: state.best_benchmark.clone(),
@@ -632,6 +672,7 @@ async fn main() {
     // ── Normal agent mode — unwrap required args (clap guarantees presence) ──
     let api_url = args.api_url.unwrap();
     let api_key = args.api_key.unwrap();
+    let user_agent = args.user_agent.as_deref();
     let model = args.model.unwrap();
     let display_model_name = args.model_name.clone().unwrap_or_else(|| model.clone());
     let system_prompt_path = args.system_prompt.unwrap();
@@ -664,7 +705,7 @@ async fn main() {
         }
     };
     eprintln!("[agent] Real-time log: {}", logger.path().display());
-    logger.log_session_start(&display_model_name, &args.work_dir, &args.thinking_mode);
+    logger.log_session_start(&display_model_name, &args.work_dir, &args.thinking_mode, &args.reasoning_effort);
 
     let client = reqwest::Client::new();
     let tool_defs = get_tool_definitions();
@@ -761,6 +802,7 @@ async fn main() {
             &client,
             &api_url,
             &api_key,
+            user_agent,
             &model,
             &messages,
             &tool_defs,
@@ -780,7 +822,7 @@ async fn main() {
             Err(e) => {
                 eprintln!("[agent] LLM API error: {}. Ending session.", e);
                 logger.log_error(&format!("LLM API error: {}", e));
-                save_session_context(&work_dir, &messages, &state);
+                save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
                 logger.log_session_end(
                     state.tool_calls_used,
                     state.tool_calls_total,
@@ -807,7 +849,7 @@ async fn main() {
                 if let Some(content) = &response_msg.content {
                     eprintln!("[agent] Assistant (no tools): {}", &content[..content.len().min(200)]);
                     messages.push(build_assistant_content_message(content, reasoning_content));
-                    save_session_context(&work_dir, &messages, &state);
+                    save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
                 } else {
                     eprintln!("[agent] Empty response from LLM, ending session.");
                     logger.log_session_end(
@@ -901,7 +943,7 @@ async fn main() {
                 messages.push(build_tool_result_message(tool_call_id, &result));
 
                 // Persist session context after each tool call for crash recovery
-                save_session_context(&work_dir, &messages, &state);
+                save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
 
                 // Check if this was a finish call
                 if tool_name == "finish" {
@@ -947,7 +989,7 @@ async fn main() {
             logger.log_llm_response(false, 0, Some(&content), reasoning_content.as_deref(), llm_duration_ms);
             eprintln!("[agent] Assistant: {}", &content[..content.len().min(200)]);
             messages.push(build_assistant_content_message(&content, reasoning_content));
-            save_session_context(&work_dir, &messages, &state);
+            save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
         } else {
             // Unexpected: no tool calls and no content
             logger.log_llm_response(false, 0, None, reasoning_content.as_deref(), llm_duration_ms);
@@ -963,7 +1005,7 @@ async fn main() {
     }
 
     // Save evaluation log
-    save_eval_log(&work_dir, &state);
+    save_eval_log(&work_dir, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
 
     // Print final status
     let status = state.get_status();
@@ -1329,6 +1371,14 @@ mod tests {
     }
 
     #[test]
+    fn test_thinking_mode_deepseek() {
+        let extra = build_thinking_extra("deepseek", "max");
+        assert_eq!(extra["thinking"], serde_json::json!({"type": "enabled"}));
+        assert_eq!(extra["reasoning_effort"], serde_json::json!("max"));
+        assert_eq!(extra.len(), 2);
+    }
+
+    #[test]
     fn test_thinking_mode_gemini_flattened_in_request() {
         let req = ChatRequest {
             model: "test".to_string(),
@@ -1398,13 +1448,16 @@ mod tests {
             10,
         );
 
-        save_eval_log(&dir, &state);
+        save_eval_log(&dir, &state, "test-model", "reasoning", "xhigh");
 
         let log_path = dir.join("eval_log.json");
         assert!(log_path.exists());
 
         let content = std::fs::read_to_string(&log_path).unwrap();
         let log: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(log["model_name"], "test-model");
+        assert_eq!(log["thinking_mode"], "reasoning");
+        assert_eq!(log["reasoning_effort"], "xhigh");
         assert_eq!(log["tool_calls_used"], 1);
         assert_eq!(log["tool_calls_total"], 50);
         assert_eq!(log["call_log"].as_array().unwrap().len(), 1);
@@ -1439,11 +1492,14 @@ mod tests {
             },
         ];
 
-        save_session_context(&dir, &messages, &state);
+        save_session_context(&dir, &messages, &state, "test-model", "reasoning", "xhigh");
 
         let ctx = load_session_context(&dir).expect("should load session context");
         assert_eq!(ctx.tool_calls_used, 1);
         assert_eq!(ctx.tool_calls_total, 50);
+        assert_eq!(ctx.model_name, "test-model");
+        assert_eq!(ctx.thinking_mode, "reasoning");
+        assert_eq!(ctx.reasoning_effort, "xhigh");
         assert_eq!(ctx.messages.len(), 2);
         assert_eq!(ctx.messages[0].role, "system");
         assert_eq!(ctx.messages[1].role, "user");

@@ -93,6 +93,9 @@ MODEL_NAME=gpt-5.4-pro WORK_DIR=./leaderboard/gpt-5.4-pro-turn-1 THINKING_MODE=r
 
 # Doubao 系列 — 发送 {"reasoning_effort": "high"}
 THINKING_MODE=doubao REASONING_EFFORT=high bash scripts/run_eval.sh
+
+# DeepSeek 系列 — 发送 {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}
+THINKING_MODE=deepseek REASONING_EFFORT=max bash scripts/run_eval.sh
 ```
 
 脚本会依次执行：
@@ -149,7 +152,7 @@ MODEL_NAME=gemini WORK_DIR=./leaderboard/gemini-turn-1 \
 | `API_URL` | 是 | — | LLM API 端点（OpenAI 兼容格式） |
 | `API_KEY` | 是 | — | LLM API 密钥 |
 | `MODEL_ID` | 是 | — | API 中的模型标识符 |
-| `THINKING_MODE` | 否 | `false` | 模型思考/推理参数模式（`false`/`true`/`openai`/`kimi`/`gemini`/`reasoning`/`openai-reasoning`/`doubao`） |
+| `THINKING_MODE` | 否 | `false` | 模型思考/推理参数模式（`false`/`true`/`openai`/`kimi`/`gemini`/`reasoning`/`openai-reasoning`/`doubao`/`deepseek`） |
 | `REASONING_EFFORT` | 否 | `medium` | 推理强度，供支持 effort 风格参数的模型使用，如 `minimal`/`low`/`medium`/`high`/`xhigh` |
 | `API_INTERVAL_MS` | 否 | `0` | LLM API 调用最小间隔（毫秒），用于限速防止 429 |
 | `CPU_CORES` | 否 | `0-3` | 服务器进程绑定的 CPU 核心（taskset 格式，空字符串禁用） |
@@ -165,6 +168,7 @@ MODEL_NAME=gemini WORK_DIR=./leaderboard/gemini-turn-1 \
 - `THINKING_MODE=gemini`：发送 `{"reasoning":{"enabled":true}}`
 - `THINKING_MODE=reasoning` 或 `openai-reasoning`：发送 `{"reasoning":{"effort":"<REASONING_EFFORT>"}}`
 - `THINKING_MODE=doubao`：发送 `{"reasoning_effort":"<REASONING_EFFORT>"}`
+- `THINKING_MODE=deepseek`：发送 `{"thinking":{"type":"enabled"}, "reasoning_effort":"<REASONING_EFFORT>"}`
 
 显示名规则：
 
@@ -406,6 +410,19 @@ python3 scripts/render_leaderboard.py --input results/leaderboard.json --output 
 # 渲染包含所有条目的完整图片（而非每个模型只保留最佳成绩）
 python3 scripts/render_leaderboard.py --all
 ```
+
+查看动态 QPS 迭代页面：
+
+```bash
+# 在仓库根目录启动任意静态 HTTP server
+python3 -m http.server 8000
+
+# 然后打开
+http://localhost:8000/DOCUMENTS/qps-progression.html
+```
+
+该页面会在浏览器中直接加载 `results/leaderboard.json`、`DOCUMENTS/model-generation-data.json`
+以及 `leaderboard/<entry_dir>/benchmarks/benchmark_*.json`，因此更新这些数据后刷新页面即可查看最新曲线。
 
 脚本会扫描 `leaderboard/` 下每个子目录，从 `agent_log.jsonl` 第一行读取模型名称，然后按以下优先级提取最佳 QPS 结果：
 
