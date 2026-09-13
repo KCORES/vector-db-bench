@@ -6,6 +6,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "tool", content = "params")]
 pub enum ToolCall {
+    #[serde(rename = "bash")]
+    Bash { command: String },
+
+    #[serde(rename = "str_replace_editor")]
+    StrReplaceEditor {
+        command: String,
+        path: String,
+        file_text: Option<String>,
+        insert_line: Option<i64>,
+        new_str: Option<String>,
+        old_str: Option<String>,
+        view_range: Option<Vec<i64>>,
+    },
+
     #[serde(rename = "read_file")]
     ReadFile { path: String },
 
@@ -294,6 +308,20 @@ pub fn get_tool_definitions() -> Vec<serde_json::Value> {
     ]
 }
 
+/// Select a stable subset of the current tool catalog by function name.
+pub fn get_tool_definitions_for_names(names: &[&str]) -> Vec<serde_json::Value> {
+    let definitions = get_tool_definitions();
+    names
+        .iter()
+        .filter_map(|name| {
+            definitions
+                .iter()
+                .find(|definition| definition["function"]["name"] == *name)
+                .cloned()
+        })
+        .collect()
+}
+
 // ─── Tool call dispatch ──────────────────────────────────────────────────────
 
 /// Dispatch a tool call to the appropriate handler.
@@ -309,6 +337,27 @@ pub async fn dispatch_tool_call(
     state: &mut crate::state::AgentState,
 ) -> ToolResult {
     let result = match call {
+        ToolCall::Bash { command } => {
+            crate::sandbox::run_dsh_bash(base_dir, command, Some(300)).await
+        }
+        ToolCall::StrReplaceEditor {
+            command,
+            path,
+            file_text,
+            insert_line,
+            new_str,
+            old_str,
+            view_range,
+        } => crate::sandbox::str_replace_editor(
+            base_dir,
+            command,
+            path,
+            file_text.as_deref(),
+            *insert_line,
+            new_str.as_deref(),
+            old_str.as_deref(),
+            view_range.as_deref(),
+        ),
         ToolCall::ReadFile { path } => crate::sandbox::read_file(base_dir, path),
         ToolCall::WriteFile { path, content } => {
             crate::sandbox::write_file(base_dir, path, content)
@@ -318,11 +367,16 @@ pub async fn dispatch_tool_call(
             concurrency,
             warmup,
             max_queries,
-        } => crate::bench_tools::run_benchmark(base_dir, config, *concurrency, *warmup, *max_queries).await,
+        } => {
+            crate::bench_tools::run_benchmark(base_dir, config, *concurrency, *warmup, *max_queries)
+                .await
+        }
         ToolCall::RunProfiling { duration } => {
             crate::bench_tools::run_profiling(base_dir, config, *duration).await
         }
-        ToolCall::RunCorrectnessTest => crate::bench_tools::run_correctness_test(base_dir, config).await,
+        ToolCall::RunCorrectnessTest => {
+            crate::bench_tools::run_correctness_test(base_dir, config).await
+        }
         ToolCall::BuildProject => crate::bench_tools::build_project_tool(base_dir).await,
         ToolCall::GetStatus => ToolResult::GetStatus(state.get_status()),
         ToolCall::Finish { summary } => state.finish(base_dir, config, summary).await,
@@ -348,7 +402,10 @@ pub async fn dispatch_tool_call(
                     let _ = std::fs::remove_dir_all(&backup_dir);
                 }
                 if let Err(e) = copy_dir_recursive(&src_dir, &backup_dir) {
-                    eprintln!("[agent] Warning: failed to backup src to src_best_qps: {}", e);
+                    eprintln!(
+                        "[agent] Warning: failed to backup src to src_best_qps: {}",
+                        e
+                    );
                 }
             }
         }
@@ -527,17 +584,48 @@ mod tests {
     }
 
     #[test]
+    fn test_get_tool_definitions_for_names_preserves_requested_order() {
+        let defs = get_tool_definitions_for_names(&["write_file", "read_file"]);
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0]["function"]["name"], "write_file");
+        assert_eq!(defs[1]["function"]["name"], "read_file");
+    }
+
+    #[test]
     fn test_tool_call_all_variants_roundtrip() {
         let calls = vec![
-            ToolCall::ReadFile { path: "a.txt".into() },
-            ToolCall::WriteFile { path: "b.txt".into(), content: "data".into() },
+            ToolCall::Bash {
+                command: "pwd".into(),
+            },
+            ToolCall::StrReplaceEditor {
+                command: "view".into(),
+                path: "src/db.rs".into(),
+                file_text: None,
+                insert_line: None,
+                new_str: None,
+                old_str: None,
+                view_range: Some(vec![1, 10]),
+            },
+            ToolCall::ReadFile {
+                path: "a.txt".into(),
+            },
+            ToolCall::WriteFile {
+                path: "b.txt".into(),
+                content: "data".into(),
+            },
             ToolCall::ListFiles { path: ".".into() },
-            ToolCall::RunBenchmark { concurrency: Some(8), warmup: Some(500), max_queries: None },
+            ToolCall::RunBenchmark {
+                concurrency: Some(8),
+                warmup: Some(500),
+                max_queries: None,
+            },
             ToolCall::RunProfiling { duration: Some(60) },
             ToolCall::RunCorrectnessTest,
             ToolCall::BuildProject,
             ToolCall::GetStatus,
-            ToolCall::Finish { summary: "done".into() },
+            ToolCall::Finish {
+                summary: "done".into(),
+            },
         ];
         for call in &calls {
             let json = serde_json::to_string(call).unwrap();
@@ -555,7 +643,7 @@ mod tests {
             data_dir: dir.join("nonexistent_data"),
             cpu_cores: None,
         };
-    let mut state = crate::state::AgentState::new(None);
+        let mut state = crate::state::AgentState::new(None);
         let call = ToolCall::GetStatus;
         let result = dispatch_tool_call(&call, &dir, &config, &mut state).await;
         match result {

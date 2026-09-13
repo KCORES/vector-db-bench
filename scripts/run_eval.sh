@@ -25,6 +25,7 @@
 #   DATA_DIR        - 数据集目录（默认: ./data）
 #   RESULTS_DIR     - 结果输出目录（默认: ./results）
 #   MAX_TOOL_CALLS  - 最大工具调用次数（默认: 50）
+#   SCAFFOLD_MODE   - 首轮工具脚手架（默认: current）
 #
 # Usage:
 #   MODEL_NAME=gpt-4o API_URL=https://api.openai.com/v1 API_KEY=sk-xxx MODEL_ID=gpt-4o \
@@ -49,6 +50,11 @@ if [[ "${1:-}" == "--rebuild-leaderboard" ]]; then
     exec python3 "${SCRIPT_DIR}/rebuild_leaderboard.py" \
         --leaderboard-dir "${LEADERBOARD_DIR}" \
         --output "${RESULTS_DIR}/leaderboard.json"
+fi
+
+PREPARE_ONLY=false
+if [[ "${1:-}" == "--prepare-only" ]]; then
+    PREPARE_ONLY=true
 fi
 
 # ─── Configuration with defaults ─────────────────────────────────────────────
@@ -77,6 +83,17 @@ CPU_CORES="${CPU_CORES:-0-3}"
 MAX_TOOL_CALLS="${MAX_TOOL_CALLS:-50}"
 DEBUG="${DEBUG:-false}"
 USER_AGENT="${USER_AGENT:-}"
+PRESERVE_WORK_DIR="${PRESERVE_WORK_DIR:-false}"
+EVAL_MODE="${EVAL_MODE:-default}"
+SCAFFOLD_MODE="${SCAFFOLD_MODE:-current}"
+CONTINUE_FROM="${CONTINUE_FROM:-}"
+CONTINUE_SOURCE="${CONTINUE_SOURCE:-best}"
+CONTINUE_CONTEXT="${CONTINUE_CONTEXT:-fresh}"
+WORK_DIR_POLICY="${WORK_DIR_POLICY:-replace}"
+SKIP_PREP="${SKIP_PREP:-false}"
+SKIP_COLLECT="${SKIP_COLLECT:-false}"
+BATCH_ID="${BATCH_ID:-}"
+RUN_ID="${RUN_ID:-}"
 
 THINKING_MODE_NORMALIZED="$(echo "${THINKING_MODE}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')"
 MODEL_DISPLAY_NAME="${MODEL_NAME}"
@@ -88,7 +105,7 @@ case "${THINKING_MODE_NORMALIZED}" in
         ;;
 esac
 
-if [[ "${WORK_DIR_WAS_SET}" == "true" && "${MODEL_DISPLAY_NAME}" != "${MODEL_NAME}" ]]; then
+if [[ "${PRESERVE_WORK_DIR}" != "true" && "${WORK_DIR_WAS_SET}" == "true" && "${MODEL_DISPLAY_NAME}" != "${MODEL_NAME}" ]]; then
     if [[ "${WORK_DIR}" == *"${MODEL_NAME}"* && "${WORK_DIR}" != *"${MODEL_DISPLAY_NAME}"* ]]; then
         WORK_DIR="${WORK_DIR/${MODEL_NAME}/${MODEL_DISPLAY_NAME}}"
     fi
@@ -105,6 +122,24 @@ SKELETON_DIR="${PROJECT_ROOT}/skeleton"
 BENCHMARK_BIN="${PROJECT_ROOT}/benchmark/target/release/vector-db-benchmark"
 AGENT_BIN="${PROJECT_ROOT}/agent/target/release/vector-db-agent"
 RESUME_SESSION=false
+CONTINUE_CONTEXT_FILE=""
+
+case "${WORK_DIR_POLICY}" in
+    replace|fail|resume) ;;
+    *) echo "[run_eval] ERROR: WORK_DIR_POLICY must be replace, fail, or resume" >&2; exit 1 ;;
+esac
+case "${CONTINUE_SOURCE}" in
+    best|current) ;;
+    *) echo "[run_eval] ERROR: CONTINUE_SOURCE must be best or current" >&2; exit 1 ;;
+esac
+case "${CONTINUE_CONTEXT}" in
+    fresh|full) ;;
+    *) echo "[run_eval] ERROR: CONTINUE_CONTEXT must be fresh or full" >&2; exit 1 ;;
+esac
+case "${SCAFFOLD_MODE}" in
+    current|anchored-rw|dsh-aligned) ;;
+    *) echo "[run_eval] ERROR: SCAFFOLD_MODE must be current, anchored-rw, or dsh-aligned" >&2; exit 1 ;;
+esac
 
 # ─── Helper functions ─────────────────────────────────────────────────────────
 log() {
@@ -200,6 +235,50 @@ step_build_binaries() {
 step_init_workdir() {
     log "Step 5: Initializing working directory..."
 
+    if [[ -n "${CONTINUE_FROM}" ]]; then
+        local parent_dir
+        parent_dir="$(cd "${CONTINUE_FROM}" 2>/dev/null && pwd)" \
+            || die "Continuation source does not exist: ${CONTINUE_FROM}"
+        local target_parent
+        target_parent="$(cd "$(dirname "${WORK_DIR}")" 2>/dev/null && pwd)" \
+            || die "Target parent directory does not exist: $(dirname "${WORK_DIR}")"
+        local target_abs="${target_parent}/$(basename "${WORK_DIR}")"
+        [[ "${parent_dir}" != "${target_abs}" ]] \
+            || die "CONTINUE_FROM and WORK_DIR must be different directories"
+        [[ -f "${parent_dir}/session_context.json" ]] \
+            || die "Continuation source has no session_context.json: ${parent_dir}"
+        if [[ -e "${WORK_DIR}" ]]; then
+            die "Continuation target already exists and will not be overwritten: ${WORK_DIR}"
+        fi
+
+        log "  Creating continuation workdir from ${parent_dir}..."
+        cp -r "${SKELETON_DIR}" "${WORK_DIR}" \
+            || die "Failed to copy skeleton to continuation workdir"
+
+        local source_dir="${parent_dir}/src"
+        if [[ "${CONTINUE_SOURCE}" == "best" ]]; then
+            source_dir="${parent_dir}/src_best_qps"
+        fi
+        [[ -d "${source_dir}" ]] \
+            || die "Continuation source code not found: ${source_dir}"
+
+        rm -rf "${WORK_DIR}/src"
+        cp -r "${source_dir}" "${WORK_DIR}/src" \
+            || die "Failed to copy continuation source"
+        if [[ -f "${parent_dir}/Cargo.toml" ]]; then
+            cp "${parent_dir}/Cargo.toml" "${WORK_DIR}/Cargo.toml"
+        fi
+        if [[ -f "${parent_dir}/Cargo.lock" ]]; then
+            cp "${parent_dir}/Cargo.lock" "${WORK_DIR}/Cargo.lock"
+        fi
+        cp -r "${WORK_DIR}/src" "${WORK_DIR}/src_best_qps"
+
+        CONTINUE_CONTEXT_FILE="${parent_dir}/session_context.json"
+        RESUME_SESSION=false
+        log "  Continuation initialized (${CONTINUE_SOURCE}, ${CONTINUE_CONTEXT} context)."
+        return
+    fi
+
     # If resuming (session_context.json exists and not completed), skip re-init
     local ctx_file="${WORK_DIR}/session_context.json"
     if [[ -f "${ctx_file}" ]]; then
@@ -208,6 +287,9 @@ step_init_workdir() {
         used="$(python3 -c "import json; d=json.load(open('${ctx_file}')); print(d.get('tool_calls_used',0))" 2>/dev/null || echo 0)"
         total="$(python3 -c "import json; d=json.load(open('${ctx_file}')); print(d.get('tool_calls_total',50))" 2>/dev/null || echo 50)"
         if [[ "${used}" -lt "${total}" ]]; then
+            if [[ "${WORK_DIR_POLICY}" == "fail" ]]; then
+                die "Working directory already exists: ${WORK_DIR}"
+            fi
             log "  Session context found (${used}/${total} tool calls). Skipping workdir re-init for resume."
             RESUME_SESSION=true
             return
@@ -219,8 +301,18 @@ step_init_workdir() {
     RESUME_SESSION=false
 
     if [[ -d "${WORK_DIR}" ]]; then
-        log "  Removing existing working directory: ${WORK_DIR}"
-        rm -rf "${WORK_DIR}"
+        case "${WORK_DIR_POLICY}" in
+            fail)
+                die "Working directory already exists: ${WORK_DIR}"
+                ;;
+            resume)
+                die "WORK_DIR_POLICY=resume requires an incomplete session_context.json"
+                ;;
+            replace)
+                log "  Removing existing working directory: ${WORK_DIR}"
+                rm -rf "${WORK_DIR}"
+                ;;
+        esac
     fi
 
     log "  Copying skeleton to ${WORK_DIR}..."
@@ -259,6 +351,17 @@ step_run_agent() {
         log "  User-Agent: ${USER_AGENT}"
     fi
 
+    local continuation_args=()
+    if [[ -n "${CONTINUE_CONTEXT_FILE}" ]]; then
+        continuation_args=(
+            --continue-context "${CONTINUE_CONTEXT_FILE}"
+            --continue-context-mode "${CONTINUE_CONTEXT}"
+            --parent-work-dir "${CONTINUE_FROM}"
+            --continuation-source "${CONTINUE_SOURCE}"
+        )
+        log "  Continue from: ${CONTINUE_FROM} (${CONTINUE_SOURCE}/${CONTINUE_CONTEXT})"
+    fi
+
     "${AGENT_BIN}" \
         --api-url "${API_URL}" \
         --api-key "${API_KEY}" \
@@ -273,6 +376,11 @@ step_run_agent() {
         --benchmark-bin "${BENCHMARK_BIN}" \
         --cpu-cores "${CPU_CORES}" \
         --max-tool-calls "${MAX_TOOL_CALLS}" \
+        --eval-mode "${EVAL_MODE}" \
+        --scaffold-mode "${SCAFFOLD_MODE}" \
+        --batch-id "${BATCH_ID}" \
+        --run-id "${RUN_ID}" \
+        "${continuation_args[@]}" \
         ${debug_flag} \
         ${resume_flag} \
         ${user_agent_flag:+${user_agent_flag} "${USER_AGENT}"} \
@@ -460,18 +568,32 @@ main() {
     log "API interval:${API_INTERVAL_MS}ms"
     log "CPU cores:   ${CPU_CORES}"
     log "Max tools:   ${MAX_TOOL_CALLS}"
+    log "Eval mode:   ${EVAL_MODE}"
+    log "Scaffold:    ${SCAFFOLD_MODE}"
     log "Data dir:    ${DATA_DIR}"
     log "Work dir:    ${WORK_DIR}"
     log "Results dir: ${RESULTS_DIR}"
     log "=========================================="
 
-    step_download_dataset
-    step_convert_data
-    step_generate_ground_truth
-    step_build_binaries
+    if [[ "${SKIP_PREP}" != "true" ]]; then
+        step_download_dataset
+        step_convert_data
+        step_generate_ground_truth
+        step_build_binaries
+    else
+        log "Skipping preparation steps (SKIP_PREP=true)."
+    fi
+    if [[ "${PREPARE_ONLY}" == "true" ]]; then
+        log "Preparation complete."
+        return
+    fi
     step_init_workdir
     step_run_agent
-    step_collect_results
+    if [[ "${SKIP_COLLECT}" != "true" ]]; then
+        step_collect_results
+    else
+        log "Skipping result collection (SKIP_COLLECT=true)."
+    fi
 
     log "=========================================="
     log "Evaluation complete for ${MODEL_DISPLAY_NAME}!"

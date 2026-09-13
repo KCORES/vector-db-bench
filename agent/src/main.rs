@@ -1,18 +1,25 @@
 mod bench_tools;
+mod eval_mode;
 mod evaluator;
 mod logger;
 mod sandbox;
+mod scaffold;
 mod state;
 mod tools;
 
 use clap::Parser;
+use eval_mode::{ContinueContextMode, EvalMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use state::AgentState;
 use logger::AgentLogger;
-use tools::{dispatch_tool_call, get_tool_definitions, BenchmarkResult, ToolCall, ToolResult};
+use scaffold::{
+    tool_names, validate_dsh_fixtures, ScaffoldMode, ScaffoldPhase, DSH_ADAPTER_POLICY,
+    DSH_FIXTURE_SYSTEM_SHA256, DSH_FIXTURE_TOOLS_SHA256, DSH_HARNESS_COMMIT,
+};
+use state::AgentState;
+use tools::{dispatch_tool_call, BenchmarkResult, ToolCall, ToolResult};
 
 /// Vector DB Agent - Tool Call Agent for LLM evaluation
 #[derive(Parser, Debug)]
@@ -99,6 +106,38 @@ struct Args {
     /// from that file and continue where it left off.
     #[arg(long, default_value_t = false)]
     resume: bool,
+
+    /// Model-independent validation scenario applied as a user instruction.
+    #[arg(long, default_value = "default")]
+    eval_mode: EvalMode,
+
+    /// API-visible scaffold used for the initial request.
+    #[arg(long, default_value = "current")]
+    scaffold_mode: ScaffoldMode,
+
+    /// Read a completed parent session context and start a new validation phase.
+    #[arg(long)]
+    continue_context: Option<String>,
+
+    /// How much parent conversation history to inherit: fresh or full.
+    #[arg(long, default_value = "fresh")]
+    continue_context_mode: ContinueContextMode,
+
+    /// Parent work directory recorded as provenance for continuation runs.
+    #[arg(long, default_value = "")]
+    parent_work_dir: String,
+
+    /// Parent source selection recorded as provenance: best or current.
+    #[arg(long, default_value = "")]
+    continuation_source: String,
+
+    /// Optional validation batch identifier.
+    #[arg(long, default_value = "")]
+    batch_id: String,
+
+    /// Optional run identifier within a validation batch.
+    #[arg(long, default_value = "")]
+    run_id: String,
 }
 
 // ─── OpenAI API types ────────────────────────────────────────────────────────
@@ -213,7 +252,10 @@ fn build_thinking_extra(
             );
         }
         "doubao" => {
-            extra.insert("reasoning_effort".to_string(), serde_json::json!(reasoning_effort));
+            extra.insert(
+                "reasoning_effort".to_string(),
+                serde_json::json!(reasoning_effort),
+            );
         }
         "deepseek" => {
             // DeepSeek requires both thinking toggle and reasoning_effort
@@ -221,7 +263,10 @@ fn build_thinking_extra(
                 "thinking".to_string(),
                 serde_json::json!({"type": "enabled"}),
             );
-            extra.insert("reasoning_effort".to_string(), serde_json::json!(reasoning_effort));
+            extra.insert(
+                "reasoning_effort".to_string(),
+                serde_json::json!(reasoning_effort),
+            );
         }
         _ => {} // "false" or anything else — no extra fields
     }
@@ -230,6 +275,7 @@ fn build_thinking_extra(
 
 /// Call the LLM API with retry logic and exponential backoff.
 /// `api_interval_ms` is used as the minimum retry backoff for 429 errors.
+#[allow(clippy::too_many_arguments)]
 async fn call_llm(
     client: &reqwest::Client,
     api_url: &str,
@@ -284,15 +330,12 @@ async fn call_llm(
             .post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json");
-        
+
         if let Some(ua) = user_agent {
             request = request.header("User-Agent", ua);
         }
-        
-        let response = request
-            .json(&request_body)
-            .send()
-            .await;
+
+        let response = request.json(&request_body).send().await;
 
         match response {
             Ok(resp) => {
@@ -331,7 +374,10 @@ async fn call_llm(
                 if attempt < MAX_RETRIES - 1 {
                     continue;
                 }
-                return Err(format!("LLM API request failed after {} retries: {}", MAX_RETRIES, e));
+                return Err(format!(
+                    "LLM API request failed after {} retries: {}",
+                    MAX_RETRIES, e
+                ));
             }
         }
     }
@@ -344,6 +390,40 @@ async fn call_llm(
 /// Parse a ToolCall from the function name and JSON arguments string.
 fn parse_tool_call(name: &str, arguments: &str) -> Result<ToolCall, String> {
     match name {
+        "bash" => {
+            let v: serde_json::Value =
+                serde_json::from_str(arguments).map_err(|e| format!("Invalid JSON: {}", e))?;
+            Ok(ToolCall::Bash {
+                command: v["command"]
+                    .as_str()
+                    .ok_or("Missing 'command' field")?
+                    .to_string(),
+            })
+        }
+        "str_replace_editor" => {
+            let v: serde_json::Value =
+                serde_json::from_str(arguments).map_err(|e| format!("Invalid JSON: {}", e))?;
+            Ok(ToolCall::StrReplaceEditor {
+                command: v["command"]
+                    .as_str()
+                    .ok_or("Missing 'command' field")?
+                    .to_string(),
+                path: v["path"]
+                    .as_str()
+                    .ok_or("Missing 'path' field")?
+                    .to_string(),
+                file_text: v["file_text"].as_str().map(ToOwned::to_owned),
+                insert_line: v["insert_line"].as_i64(),
+                new_str: v["new_str"].as_str().map(ToOwned::to_owned),
+                old_str: v["old_str"].as_str().map(ToOwned::to_owned),
+                view_range: v["view_range"].as_array().map(|values| {
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_i64)
+                        .collect()
+                }),
+            })
+        }
         "read_file" => {
             let v: serde_json::Value =
                 serde_json::from_str(arguments).map_err(|e| format!("Invalid JSON: {}", e))?;
@@ -425,7 +505,10 @@ fn build_system_message(content: &str) -> ChatMessage {
 }
 
 /// Build an assistant message with tool calls (from LLM response).
-fn build_assistant_tool_calls_message(tool_calls: Vec<ToolCallMessage>, reasoning_content: Option<String>) -> ChatMessage {
+fn build_assistant_tool_calls_message(
+    tool_calls: Vec<ToolCallMessage>,
+    reasoning_content: Option<String>,
+) -> ChatMessage {
     ChatMessage {
         role: "assistant".to_string(),
         content: None,
@@ -436,7 +519,10 @@ fn build_assistant_tool_calls_message(tool_calls: Vec<ToolCallMessage>, reasonin
 }
 
 /// Build an assistant message with text content (no tool calls).
-fn build_assistant_content_message(content: &str, reasoning_content: Option<String>) -> ChatMessage {
+fn build_assistant_content_message(
+    content: &str,
+    reasoning_content: Option<String>,
+) -> ChatMessage {
     ChatMessage {
         role: "assistant".to_string(),
         content: Some(content.to_string()),
@@ -458,6 +544,45 @@ fn build_tool_result_message(tool_call_id: &str, result: &ToolResult) -> ChatMes
     }
 }
 
+fn build_continuation_messages(
+    eval_mode: EvalMode,
+    context_mode: ContinueContextMode,
+    system_prompt: &str,
+    mut parent_messages: Vec<ChatMessage>,
+    parent_summary: &str,
+) -> Vec<ChatMessage> {
+    let user_message = ChatMessage {
+        role: "user".to_string(),
+        content: Some(eval_mode.continuation_user_message(parent_summary)),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    };
+    match context_mode {
+        ContinueContextMode::Full => {
+            parent_messages.push(user_message);
+            parent_messages
+        }
+        ContinueContextMode::Fresh => {
+            vec![build_system_message(system_prompt), user_message]
+        }
+    }
+}
+
+fn promote_scaffold_after_response(
+    phase: ScaffoldPhase,
+    metadata: &mut RunMetadata,
+    llm_request_index: u32,
+) -> ScaffoldPhase {
+    if phase == ScaffoldPhase::Bootstrap {
+        metadata.scaffold_phase = ScaffoldPhase::Promoted.as_str().to_string();
+        metadata.promoted_after_llm_request = Some(llm_request_index);
+        ScaffoldPhase::Promoted
+    } else {
+        phase
+    }
+}
+
 // ─── Eval log ────────────────────────────────────────────────────────────────
 
 /// Save the evaluation log to a JSON file.
@@ -467,11 +592,31 @@ fn save_eval_log(
     model_name: &str,
     thinking_mode: &str,
     reasoning_effort: &str,
+    metadata: &RunMetadata,
 ) {
     let log = serde_json::json!({
         "model_name": model_name,
         "thinking_mode": thinking_mode,
         "reasoning_effort": reasoning_effort,
+        "eval_mode": metadata.eval_mode,
+        "scaffold_mode": metadata.scaffold_mode,
+        "scaffold_phase": metadata.scaffold_phase,
+        "initial_tool_names": metadata.initial_tool_names,
+        "initial_tool_count": metadata.initial_tool_names.len(),
+        "promoted_tool_names": metadata.promoted_tool_names,
+        "promoted_tool_count": metadata.promoted_tool_names.len(),
+        "promoted_after_llm_request": metadata.promoted_after_llm_request,
+        "llm_requests_made": metadata.llm_requests_made,
+        "dsh_harness_commit": metadata.dsh_harness_commit,
+        "dsh_fixture_system_sha256": metadata.dsh_fixture_system_sha256,
+        "dsh_fixture_tools_sha256": metadata.dsh_fixture_tools_sha256,
+        "scaffold_adapter_policy": metadata.scaffold_adapter_policy,
+        "parent_work_dir": metadata.parent_work_dir,
+        "continuation_source": metadata.continuation_source,
+        "continuation_context": metadata.continuation_context,
+        "batch_id": metadata.batch_id,
+        "run_id": metadata.run_id,
+        "inherited_best_benchmark": metadata.inherited_best_benchmark,
         "tool_calls_used": state.tool_calls_used,
         "tool_calls_total": state.tool_calls_total,
         "call_log": state.call_log,
@@ -480,7 +625,10 @@ fn save_eval_log(
     });
 
     let log_path = work_dir.join("eval_log.json");
-    match std::fs::write(&log_path, serde_json::to_string_pretty(&log).unwrap_or_default()) {
+    match std::fs::write(
+        &log_path,
+        serde_json::to_string_pretty(&log).unwrap_or_default(),
+    ) {
         Ok(()) => eprintln!("[agent] Eval log saved to {}", log_path.display()),
         Err(e) => eprintln!("[agent] Failed to save eval log: {}", e),
     }
@@ -489,6 +637,44 @@ fn save_eval_log(
 // ─── Session context persistence ─────────────────────────────────────────────
 
 const SESSION_CONTEXT_FILE: &str = "session_context.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RunMetadata {
+    #[serde(default)]
+    eval_mode: String,
+    #[serde(default)]
+    scaffold_mode: String,
+    #[serde(default)]
+    scaffold_phase: String,
+    #[serde(default)]
+    initial_tool_names: Vec<String>,
+    #[serde(default)]
+    promoted_tool_names: Vec<String>,
+    #[serde(default)]
+    promoted_after_llm_request: Option<u32>,
+    #[serde(default)]
+    llm_requests_made: u32,
+    #[serde(default)]
+    dsh_harness_commit: String,
+    #[serde(default)]
+    dsh_fixture_system_sha256: String,
+    #[serde(default)]
+    dsh_fixture_tools_sha256: String,
+    #[serde(default)]
+    scaffold_adapter_policy: String,
+    #[serde(default)]
+    parent_work_dir: String,
+    #[serde(default)]
+    continuation_source: String,
+    #[serde(default)]
+    continuation_context: String,
+    #[serde(default)]
+    batch_id: String,
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    inherited_best_benchmark: Option<BenchmarkResult>,
+}
 
 /// Persisted session context for crash recovery / resume.
 #[derive(Debug, Serialize, Deserialize)]
@@ -502,6 +688,8 @@ struct SessionContext {
     thinking_mode: String,
     #[serde(default)]
     reasoning_effort: String,
+    #[serde(default)]
+    metadata: RunMetadata,
     /// Conversation messages (the full LLM context window)
     messages: Vec<ChatMessage>,
     /// Best benchmark seen so far
@@ -522,6 +710,7 @@ fn save_session_context(
     model_name: &str,
     thinking_mode: &str,
     reasoning_effort: &str,
+    metadata: &RunMetadata,
 ) {
     let ctx = SessionContext {
         tool_calls_used: state.tool_calls_used,
@@ -529,6 +718,7 @@ fn save_session_context(
         model_name: model_name.to_string(),
         thinking_mode: thinking_mode.to_string(),
         reasoning_effort: reasoning_effort.to_string(),
+        metadata: metadata.clone(),
         messages: messages.to_vec(),
         last_benchmark: state.last_benchmark.clone(),
         best_benchmark: state.best_benchmark.clone(),
@@ -549,10 +739,14 @@ fn save_session_context(
 /// Returns `None` if the file doesn't exist or can't be parsed.
 fn load_session_context(work_dir: &Path) -> Option<SessionContext> {
     let path = work_dir.join(SESSION_CONTEXT_FILE);
+    load_session_context_file(&path)
+}
+
+fn load_session_context_file(path: &Path) -> Option<SessionContext> {
     if !path.exists() {
         return None;
     }
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(data) => match serde_json::from_str::<SessionContext>(&data) {
             Ok(ctx) => Some(ctx),
             Err(e) => {
@@ -611,24 +805,22 @@ async fn main() {
 
     // Canonicalize all paths to absolute
     let data_dir = data_dir.canonicalize().unwrap_or_else(|e| {
-        eprintln!(
-            "[agent] ERROR: Cannot resolve data_dir: {}",
-            e
-        );
+        eprintln!("[agent] ERROR: Cannot resolve data_dir: {}", e);
         std::process::exit(1);
     });
     let benchmark_bin = benchmark_bin.canonicalize().unwrap_or_else(|e| {
-        eprintln!(
-            "[agent] ERROR: Cannot resolve benchmark_bin: {}",
-            e
-        );
+        eprintln!("[agent] ERROR: Cannot resolve benchmark_bin: {}", e);
         std::process::exit(1);
     });
 
     let bench_config = bench_tools::BenchConfig {
         benchmark_bin: benchmark_bin.clone(),
         data_dir: data_dir.clone(),
-        cpu_cores: if args.cpu_cores.is_empty() { None } else { Some(args.cpu_cores.clone()) },
+        cpu_cores: if args.cpu_cores.is_empty() {
+            None
+        } else {
+            Some(args.cpu_cores.clone())
+        },
     };
 
     // ── validate-perf mode: build, start server, run perf, report, exit ──
@@ -638,7 +830,11 @@ async fn main() {
 
         let result = bench_tools::run_profiling(&work_dir, &bench_config, Some(5)).await;
         match &result {
-            ToolResult::RunProfiling { flamegraph_svg_path, top_functions, total_samples } => {
+            ToolResult::RunProfiling {
+                flamegraph_svg_path,
+                top_functions,
+                total_samples,
+            } => {
                 eprintln!("[validate-perf] ✓ perf profiling succeeded!");
                 eprintln!("[validate-perf] Total samples: {}", total_samples);
                 if !top_functions.is_empty() {
@@ -688,6 +884,18 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if args.scaffold_mode == ScaffoldMode::DshAligned {
+        if let Err(error) = validate_dsh_fixtures() {
+            eprintln!("[agent] ERROR: {error}");
+            std::process::exit(1);
+        }
+    }
+    if args.scaffold_mode == ScaffoldMode::DshAligned && args.continue_context.is_some() {
+        eprintln!(
+            "[agent] ERROR: dsh-aligned is supported for fresh runs and interrupted-session resume, not continuation runs"
+        );
+        std::process::exit(1);
+    }
 
     eprintln!("[agent] Starting agent loop");
     eprintln!("[agent] Model ID: {}", model);
@@ -695,6 +903,68 @@ async fn main() {
     eprintln!("[agent] Work dir: {}", work_dir.display());
     eprintln!("[agent] Thinking mode: {}", args.thinking_mode);
     eprintln!("[agent] Reasoning effort: {}", args.reasoning_effort);
+    eprintln!("[agent] Eval mode: {}", args.eval_mode);
+    eprintln!("[agent] Scaffold mode: {}", args.scaffold_mode);
+
+    if args.resume && args.continue_context.is_some() {
+        eprintln!("[agent] ERROR: --resume and --continue-context are mutually exclusive");
+        std::process::exit(1);
+    }
+
+    let initial_phase = args.scaffold_mode.initial_phase();
+    let initial_definitions = args
+        .scaffold_mode
+        .tool_definitions(initial_phase)
+        .unwrap_or_else(|error| {
+            eprintln!("[agent] ERROR: {error}");
+            std::process::exit(1);
+        });
+    let promoted_definitions = args
+        .scaffold_mode
+        .tool_definitions(ScaffoldPhase::Promoted)
+        .unwrap_or_else(|error| {
+            eprintln!("[agent] ERROR: {error}");
+            std::process::exit(1);
+        });
+    let mut metadata = RunMetadata {
+        eval_mode: args.eval_mode.as_str().to_string(),
+        scaffold_mode: args.scaffold_mode.as_str().to_string(),
+        scaffold_phase: initial_phase.as_str().to_string(),
+        initial_tool_names: tool_names(&initial_definitions),
+        promoted_tool_names: tool_names(&promoted_definitions),
+        promoted_after_llm_request: None,
+        llm_requests_made: 0,
+        dsh_harness_commit: if args.scaffold_mode == ScaffoldMode::DshAligned {
+            DSH_HARNESS_COMMIT.to_string()
+        } else {
+            String::new()
+        },
+        dsh_fixture_system_sha256: if args.scaffold_mode == ScaffoldMode::DshAligned {
+            DSH_FIXTURE_SYSTEM_SHA256.to_string()
+        } else {
+            String::new()
+        },
+        dsh_fixture_tools_sha256: if args.scaffold_mode == ScaffoldMode::DshAligned {
+            DSH_FIXTURE_TOOLS_SHA256.to_string()
+        } else {
+            String::new()
+        },
+        scaffold_adapter_policy: if args.scaffold_mode == ScaffoldMode::DshAligned {
+            DSH_ADAPTER_POLICY.to_string()
+        } else {
+            String::new()
+        },
+        parent_work_dir: args.parent_work_dir.clone(),
+        continuation_source: args.continuation_source.clone(),
+        continuation_context: if args.continue_context.is_some() {
+            args.continue_context_mode.as_str().to_string()
+        } else {
+            String::new()
+        },
+        batch_id: args.batch_id.clone(),
+        run_id: args.run_id.clone(),
+        inherited_best_benchmark: None,
+    };
 
     // Initialize real-time logger
     let mut logger = match AgentLogger::new(&work_dir) {
@@ -705,14 +975,23 @@ async fn main() {
         }
     };
     eprintln!("[agent] Real-time log: {}", logger.path().display());
-    logger.log_session_start(&display_model_name, &args.work_dir, &args.thinking_mode, &args.reasoning_effort);
+    logger.log_session_start(
+        &display_model_name,
+        &args.work_dir,
+        &args.thinking_mode,
+        &args.reasoning_effort,
+        args.eval_mode.as_str(),
+        args.scaffold_mode.as_str(),
+        &args.parent_work_dir,
+        &args.batch_id,
+        &args.run_id,
+    );
 
     let client = reqwest::Client::new();
-    let tool_defs = get_tool_definitions();
     let mut state = AgentState::new(Some(args.max_tool_calls));
 
-    // ── Resume from saved session context if requested ──
-    let (mut messages, resumed) = if args.resume {
+    // ── Resume an interrupted session or continue from a completed parent ──
+    let (mut messages, initialized) = if args.resume {
         match load_session_context(&work_dir) {
             Some(ctx) if ctx.tool_calls_used < ctx.tool_calls_total => {
                 eprintln!(
@@ -724,6 +1003,14 @@ async fn main() {
                 state.last_benchmark = ctx.last_benchmark;
                 state.best_benchmark = ctx.best_benchmark;
                 state.call_log = ctx.call_log;
+                metadata = ctx.metadata;
+                if metadata.eval_mode.is_empty() {
+                    metadata.eval_mode = args.eval_mode.as_str().to_string();
+                }
+                if metadata.scaffold_mode.is_empty() {
+                    metadata.scaffold_mode = args.scaffold_mode.as_str().to_string();
+                    metadata.scaffold_phase = ScaffoldPhase::Promoted.as_str().to_string();
+                }
                 (ctx.messages, true)
             }
             Some(ctx) => {
@@ -738,16 +1025,98 @@ async fn main() {
                 (vec![], false)
             }
         }
+    } else if let Some(context_path) = &args.continue_context {
+        let context_path = PathBuf::from(context_path);
+        let parent = load_session_context_file(&context_path).unwrap_or_else(|| {
+            eprintln!(
+                "[agent] ERROR: Cannot load continuation context: {}",
+                context_path.display()
+            );
+            std::process::exit(1);
+        });
+        let inherited_best = parent
+            .best_benchmark
+            .clone()
+            .or_else(|| parent.last_benchmark.clone());
+        state.best_benchmark = inherited_best.clone();
+        metadata.inherited_best_benchmark = inherited_best.clone();
+        let summary = inherited_best
+            .as_ref()
+            .map(|benchmark| {
+                format!(
+                    "Best valid full/recorded benchmark: QPS {:.2}, recall {:.4}. \
+                     The source code was inherited from '{}'.",
+                    benchmark.qps,
+                    benchmark.recall,
+                    args.parent_work_dir
+                )
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "No valid parent benchmark was recorded. The source code was inherited from '{}'.",
+                    args.parent_work_dir
+                )
+            });
+        let continued_messages = build_continuation_messages(
+            args.eval_mode,
+            args.continue_context_mode,
+            &system_prompt,
+            parent.messages,
+            &summary,
+        );
+        eprintln!(
+            "[agent] Continuing from parent context with a fresh {}/{} budget",
+            state.tool_calls_used, state.tool_calls_total
+        );
+        (continued_messages, true)
     } else {
         (vec![], false)
     };
 
-    if !resumed {
+    let scaffold_mode = metadata
+        .scaffold_mode
+        .parse::<ScaffoldMode>()
+        .unwrap_or_else(|error| {
+            eprintln!("[agent] ERROR: invalid persisted scaffold mode: {error}");
+            std::process::exit(1);
+        });
+    let mut scaffold_phase = metadata
+        .scaffold_phase
+        .parse::<ScaffoldPhase>()
+        .unwrap_or_else(|error| {
+            eprintln!("[agent] ERROR: invalid persisted scaffold phase: {error}");
+            std::process::exit(1);
+        });
+    if initialized && scaffold_mode != args.scaffold_mode {
+        eprintln!(
+            "[agent] Resume uses persisted scaffold '{}' instead of requested '{}'",
+            scaffold_mode, args.scaffold_mode
+        );
+    }
+    if metadata.initial_tool_names.is_empty() {
+        metadata.initial_tool_names = tool_names(
+            &scaffold_mode
+                .tool_definitions(scaffold_mode.initial_phase())
+                .unwrap_or_default(),
+        );
+    }
+    if metadata.promoted_tool_names.is_empty() {
+        metadata.promoted_tool_names = tool_names(
+            &scaffold_mode
+                .tool_definitions(ScaffoldPhase::Promoted)
+                .unwrap_or_default(),
+        );
+    }
+
+    if !initialized {
+        let initial_system = scaffold_mode.initial_system_prompt(&system_prompt);
+        let initial_user = scaffold_mode
+            .initial_user_message(&system_prompt, &args.eval_mode.initial_user_message());
         messages = vec![
-            build_system_message(&system_prompt),
+            build_system_message(initial_system),
             ChatMessage {
                 role: "user".to_string(),
-                content: Some("Begin. Read the project files and start implementing.".to_string()),
+                content: Some(initial_user),
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
@@ -757,6 +1126,7 @@ async fn main() {
     let mut finished = false;
     let api_interval = std::time::Duration::from_millis(args.api_interval_ms);
     let mut last_llm_call: Option<Instant> = None;
+    let mut llm_request_index: u32 = metadata.llm_requests_made;
 
     if args.api_interval_ms > 0 {
         eprintln!("[agent] API interval: {}ms", args.api_interval_ms);
@@ -772,7 +1142,8 @@ async fn main() {
             let finish_call = ToolCall::Finish {
                 summary: "Tool call limit reached - auto finish".to_string(),
             };
-            let result = dispatch_tool_call(&finish_call, &work_dir, &bench_config, &mut state).await;
+            let result =
+                dispatch_tool_call(&finish_call, &work_dir, &bench_config, &mut state).await;
             eprintln!("[agent] Final result: {:?}", result);
             logger.log_session_end(
                 state.tool_calls_used,
@@ -783,15 +1154,35 @@ async fn main() {
             break;
         }
 
+        let request_phase = scaffold_phase;
+        let request_tool_defs = scaffold_mode
+            .tool_definitions(request_phase)
+            .unwrap_or_else(|error| {
+                eprintln!("[agent] ERROR: {error}");
+                std::process::exit(1);
+            });
+        let request_tool_names = tool_names(&request_tool_defs);
+        let context_policy = scaffold_mode.context_policy(request_phase);
+        llm_request_index += 1;
+        metadata.llm_requests_made = llm_request_index;
+
         // Log LLM request
-        logger.log_llm_request(messages.len());
+        logger.log_llm_request(
+            messages.len(),
+            request_phase.as_str(),
+            &request_tool_names,
+            context_policy,
+        );
 
         // Rate limit: wait if needed to respect api_interval_ms
         if let Some(last) = last_llm_call {
             let elapsed = last.elapsed();
             if elapsed < api_interval {
                 let wait = api_interval - elapsed;
-                eprintln!("[agent] Rate limit: waiting {}ms before next API call", wait.as_millis());
+                eprintln!(
+                    "[agent] Rate limit: waiting {}ms before next API call",
+                    wait.as_millis()
+                );
                 tokio::time::sleep(wait).await;
             }
         }
@@ -805,7 +1196,7 @@ async fn main() {
             user_agent,
             &model,
             &messages,
-            &tool_defs,
+            &request_tool_defs,
             &args.thinking_mode,
             &args.reasoning_effort,
             args.api_interval_ms,
@@ -822,7 +1213,15 @@ async fn main() {
             Err(e) => {
                 eprintln!("[agent] LLM API error: {}. Ending session.", e);
                 logger.log_error(&format!("LLM API error: {}", e));
-                save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
+                save_session_context(
+                    &work_dir,
+                    &messages,
+                    &state,
+                    &display_model_name,
+                    &args.thinking_mode,
+                    &args.reasoning_effort,
+                    &metadata,
+                );
                 logger.log_session_end(
                     state.tool_calls_used,
                     state.tool_calls_total,
@@ -833,23 +1232,46 @@ async fn main() {
             }
         };
 
+        if scaffold_phase == ScaffoldPhase::Bootstrap {
+            scaffold_phase =
+                promote_scaffold_after_response(scaffold_phase, &mut metadata, llm_request_index);
+            eprintln!(
+                "[agent] Scaffold promoted after LLM request {}",
+                llm_request_index
+            );
+        }
+
         // Process response
         // Merge reasoning fields: OpenAI/Kimi use "reasoning_content", Gemini uses "reasoning"
-        let reasoning_content = response_msg.reasoning_content.clone()
+        let reasoning_content = response_msg
+            .reasoning_content
+            .clone()
             .or_else(|| response_msg.reasoning.clone());
         if let Some(tool_calls) = response_msg.tool_calls {
             if tool_calls.is_empty() {
                 // No tool calls in response, treat as content-only
                 logger.log_llm_response(
-                    false, 0,
+                    false,
+                    0,
                     response_msg.content.as_deref(),
                     reasoning_content.as_deref(),
                     llm_duration_ms,
                 );
                 if let Some(content) = &response_msg.content {
-                    eprintln!("[agent] Assistant (no tools): {}", &content[..content.len().min(200)]);
+                    eprintln!(
+                        "[agent] Assistant (no tools): {}",
+                        &content[..content.len().min(200)]
+                    );
                     messages.push(build_assistant_content_message(content, reasoning_content));
-                    save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
+                    save_session_context(
+                        &work_dir,
+                        &messages,
+                        &state,
+                        &display_model_name,
+                        &args.thinking_mode,
+                        &args.reasoning_effort,
+                        &metadata,
+                    );
                 } else {
                     eprintln!("[agent] Empty response from LLM, ending session.");
                     logger.log_session_end(
@@ -873,7 +1295,10 @@ async fn main() {
             );
 
             // Append assistant message with tool calls
-            messages.push(build_assistant_tool_calls_message(tool_calls.clone(), reasoning_content));
+            messages.push(build_assistant_tool_calls_message(
+                tool_calls.clone(),
+                reasoning_content,
+            ));
 
             for tc in &tool_calls {
                 let tool_name = &tc.function.name;
@@ -897,12 +1322,21 @@ async fn main() {
                 );
 
                 // Parse the tool call
-                let parsed = parse_tool_call(tool_name, tool_args);
+                let parsed = if request_tool_names.iter().any(|name| name == tool_name) {
+                    parse_tool_call(tool_name, tool_args)
+                } else {
+                    Err(format!(
+                        "Tool '{}' was not published in scaffold phase '{}'",
+                        tool_name,
+                        request_phase.as_str()
+                    ))
+                };
                 let start = Instant::now();
 
                 let (result, call_for_log) = match parsed {
                     Ok(call) => {
-                        let result = dispatch_tool_call(&call, &work_dir, &bench_config, &mut state).await;
+                        let result =
+                            dispatch_tool_call(&call, &work_dir, &bench_config, &mut state).await;
                         (result, call)
                     }
                     Err(e) => {
@@ -943,7 +1377,15 @@ async fn main() {
                 messages.push(build_tool_result_message(tool_call_id, &result));
 
                 // Persist session context after each tool call for crash recovery
-                save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
+                save_session_context(
+                    &work_dir,
+                    &messages,
+                    &state,
+                    &display_model_name,
+                    &args.thinking_mode,
+                    &args.reasoning_effort,
+                    &metadata,
+                );
 
                 // Check if this was a finish call
                 if tool_name == "finish" {
@@ -968,7 +1410,8 @@ async fn main() {
                         summary: "Tool call limit reached - auto finish".to_string(),
                     };
                     let finish_result =
-                        dispatch_tool_call(&finish_call, &work_dir, &bench_config, &mut state).await;
+                        dispatch_tool_call(&finish_call, &work_dir, &bench_config, &mut state)
+                            .await;
                     eprintln!("[agent] Final result: {:?}", finish_result);
                     logger.log_session_end(
                         state.tool_calls_used,
@@ -986,13 +1429,33 @@ async fn main() {
             }
         } else if let Some(content) = response_msg.content {
             // Assistant responded with text only (no tool calls)
-            logger.log_llm_response(false, 0, Some(&content), reasoning_content.as_deref(), llm_duration_ms);
+            logger.log_llm_response(
+                false,
+                0,
+                Some(&content),
+                reasoning_content.as_deref(),
+                llm_duration_ms,
+            );
             eprintln!("[agent] Assistant: {}", &content[..content.len().min(200)]);
             messages.push(build_assistant_content_message(&content, reasoning_content));
-            save_session_context(&work_dir, &messages, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
+            save_session_context(
+                &work_dir,
+                &messages,
+                &state,
+                &display_model_name,
+                &args.thinking_mode,
+                &args.reasoning_effort,
+                &metadata,
+            );
         } else {
             // Unexpected: no tool calls and no content
-            logger.log_llm_response(false, 0, None, reasoning_content.as_deref(), llm_duration_ms);
+            logger.log_llm_response(
+                false,
+                0,
+                None,
+                reasoning_content.as_deref(),
+                llm_duration_ms,
+            );
             eprintln!("[agent] Unexpected empty response from LLM. Ending session.");
             logger.log_session_end(
                 state.tool_calls_used,
@@ -1005,7 +1468,14 @@ async fn main() {
     }
 
     // Save evaluation log
-    save_eval_log(&work_dir, &state, &display_model_name, &args.thinking_mode, &args.reasoning_effort);
+    save_eval_log(
+        &work_dir,
+        &state,
+        &display_model_name,
+        &args.thinking_mode,
+        &args.reasoning_effort,
+        &metadata,
+    );
 
     // Print final status
     let status = state.get_status();
@@ -1027,7 +1497,10 @@ async fn main() {
             best.qps, best.recall, best.recall_passed
         );
     }
-    eprintln!("[agent] Real-time log saved to: {}", logger.path().display());
+    eprintln!(
+        "[agent] Real-time log saved to: {}",
+        logger.path().display()
+    );
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -1035,6 +1508,145 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_dsh_tool_calls() {
+        let bash = parse_tool_call("bash", r#"{"command":"pwd"}"#).unwrap();
+        assert!(matches!(bash, ToolCall::Bash { command } if command == "pwd"));
+
+        let editor = parse_tool_call(
+            "str_replace_editor",
+            r#"{"command":"view","path":"src/db.rs","view_range":[1,10]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            editor,
+            ToolCall::StrReplaceEditor {
+                command,
+                path,
+                view_range: Some(range),
+                ..
+            } if command == "view" && path == "src/db.rs" && range == vec![1, 10]
+        ));
+    }
+
+    #[test]
+    fn test_scaffold_promotes_after_first_durable_response() {
+        let mut metadata = RunMetadata {
+            scaffold_mode: "anchored-rw".to_string(),
+            scaffold_phase: "bootstrap".to_string(),
+            ..RunMetadata::default()
+        };
+        let phase = promote_scaffold_after_response(ScaffoldPhase::Bootstrap, &mut metadata, 1);
+        assert_eq!(phase, ScaffoldPhase::Promoted);
+        assert_eq!(metadata.scaffold_phase, "promoted");
+        assert_eq!(metadata.promoted_after_llm_request, Some(1));
+
+        let phase = promote_scaffold_after_response(phase, &mut metadata, 2);
+        assert_eq!(phase, ScaffoldPhase::Promoted);
+        assert_eq!(metadata.promoted_after_llm_request, Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_mock_llm_observes_catalog_promotion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (mode, expected_counts) in [
+            (ScaffoldMode::AnchoredRw, [2usize, 9usize]),
+            (ScaffoldMode::DshAligned, [2usize, 11usize]),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let header_end = loop {
+                        let mut chunk = [0u8; 4096];
+                        let read = socket.read(&mut chunk).await.unwrap();
+                        assert!(read > 0);
+                        request.extend_from_slice(&chunk[..read]);
+                        if let Some(position) =
+                            request.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break position + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length: ")
+                                .or_else(|| line.strip_prefix("Content-Length: "))
+                        })
+                        .unwrap()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                    while request.len() < header_end + content_length {
+                        let mut chunk = [0u8; 4096];
+                        let read = socket.read(&mut chunk).await.unwrap();
+                        assert!(read > 0);
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request[header_end..header_end + content_length])
+                            .unwrap();
+                    let names = body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+                        .collect::<Vec<_>>();
+                    sender.send(names).await.unwrap();
+
+                    let response =
+                        r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    );
+                    socket.write_all(http.as_bytes()).await.unwrap();
+                }
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let messages = vec![build_system_message("system")];
+            let mut phase = mode.initial_phase();
+            for request_index in 1..=2 {
+                let definitions = mode.tool_definitions(phase).unwrap();
+                call_llm(
+                    &client,
+                    &format!("http://{address}"),
+                    "test-key",
+                    None,
+                    "test-model",
+                    &messages,
+                    &definitions,
+                    "false",
+                    "medium",
+                    0,
+                    false,
+                )
+                .await
+                .unwrap();
+                let observed = receiver.recv().await.unwrap();
+                assert_eq!(observed.len(), expected_counts[request_index - 1]);
+                if request_index == 1 {
+                    let mut metadata = RunMetadata {
+                        scaffold_mode: mode.as_str().to_string(),
+                        scaffold_phase: phase.as_str().to_string(),
+                        ..RunMetadata::default()
+                    };
+                    phase = promote_scaffold_after_response(phase, &mut metadata, 1);
+                }
+            }
+            server.await.unwrap();
+        }
+    }
 
     // ─── Message building tests ──────────────────────────────────────────────
 
@@ -1071,7 +1683,8 @@ mod tests {
                 arguments: r#"{"path": "src/main.rs"}"#.to_string(),
             },
         }];
-        let msg = build_assistant_tool_calls_message(tool_calls.clone(), Some("reasoning".to_string()));
+        let msg =
+            build_assistant_tool_calls_message(tool_calls.clone(), Some("reasoning".to_string()));
         assert_eq!(msg.role, "assistant");
         assert!(msg.content.is_none());
         assert_eq!(msg.reasoning_content.as_deref(), Some("reasoning"));
@@ -1140,11 +1753,8 @@ mod tests {
 
     #[test]
     fn test_parse_run_benchmark_with_params() {
-        let call = parse_tool_call(
-            "run_benchmark",
-            r#"{"concurrency": 8, "warmup": 500}"#,
-        )
-        .unwrap();
+        let call =
+            parse_tool_call("run_benchmark", r#"{"concurrency": 8, "warmup": 500}"#).unwrap();
         match call {
             ToolCall::RunBenchmark {
                 concurrency,
@@ -1205,8 +1815,7 @@ mod tests {
 
     #[test]
     fn test_parse_finish() {
-        let call =
-            parse_tool_call("finish", r#"{"summary": "Optimized search"}"#).unwrap();
+        let call = parse_tool_call("finish", r#"{"summary": "Optimized search"}"#).unwrap();
         match call {
             ToolCall::Finish { summary } => assert_eq!(summary, "Optimized search"),
             _ => panic!("Expected Finish"),
@@ -1262,7 +1871,7 @@ mod tests {
     #[test]
     fn test_chat_request_serialization() {
         let messages = vec![build_system_message("hello")];
-        let tools = get_tool_definitions();
+        let tools = crate::tools::get_tool_definitions();
         let req = ChatRequest {
             model: "gpt-4".to_string(),
             messages,
@@ -1448,7 +2057,12 @@ mod tests {
             10,
         );
 
-        save_eval_log(&dir, &state, "test-model", "reasoning", "xhigh");
+        let metadata = RunMetadata {
+            eval_mode: "continuous-opt".to_string(),
+            batch_id: "batch-1".to_string(),
+            ..RunMetadata::default()
+        };
+        save_eval_log(&dir, &state, "test-model", "reasoning", "xhigh", &metadata);
 
         let log_path = dir.join("eval_log.json");
         assert!(log_path.exists());
@@ -1458,6 +2072,8 @@ mod tests {
         assert_eq!(log["model_name"], "test-model");
         assert_eq!(log["thinking_mode"], "reasoning");
         assert_eq!(log["reasoning_effort"], "xhigh");
+        assert_eq!(log["eval_mode"], "continuous-opt");
+        assert_eq!(log["batch_id"], "batch-1");
         assert_eq!(log["tool_calls_used"], 1);
         assert_eq!(log["tool_calls_total"], 50);
         assert_eq!(log["call_log"].as_array().unwrap().len(), 1);
@@ -1492,7 +2108,20 @@ mod tests {
             },
         ];
 
-        save_session_context(&dir, &messages, &state, "test-model", "reasoning", "xhigh");
+        let metadata = RunMetadata {
+            eval_mode: "hnsw".to_string(),
+            parent_work_dir: "/tmp/parent".to_string(),
+            ..RunMetadata::default()
+        };
+        save_session_context(
+            &dir,
+            &messages,
+            &state,
+            "test-model",
+            "reasoning",
+            "xhigh",
+            &metadata,
+        );
 
         let ctx = load_session_context(&dir).expect("should load session context");
         assert_eq!(ctx.tool_calls_used, 1);
@@ -1500,6 +2129,8 @@ mod tests {
         assert_eq!(ctx.model_name, "test-model");
         assert_eq!(ctx.thinking_mode, "reasoning");
         assert_eq!(ctx.reasoning_effort, "xhigh");
+        assert_eq!(ctx.metadata.eval_mode, "hnsw");
+        assert_eq!(ctx.metadata.parent_work_dir, "/tmp/parent");
         assert_eq!(ctx.messages.len(), 2);
         assert_eq!(ctx.messages[0].role, "system");
         assert_eq!(ctx.messages[1].role, "user");
@@ -1517,5 +2148,57 @@ mod tests {
         assert!(ctx.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_old_session_context_defaults_new_metadata() {
+        let json = r#"{
+            "tool_calls_used": 1,
+            "tool_calls_total": 50,
+            "messages": [],
+            "last_benchmark": null,
+            "best_benchmark": null,
+            "call_log": []
+        }"#;
+        let ctx: SessionContext = serde_json::from_str(json).unwrap();
+        assert_eq!(ctx.metadata.eval_mode, "");
+        assert_eq!(ctx.metadata.parent_work_dir, "");
+    }
+
+    #[test]
+    fn test_fresh_continuation_discards_parent_history() {
+        let parent_messages = vec![
+            build_system_message("old system"),
+            build_assistant_content_message("finished", None),
+        ];
+        let messages = build_continuation_messages(
+            EvalMode::FailureRecovery,
+            ContinueContextMode::Fresh,
+            "new system",
+            parent_messages,
+            "QPS 500",
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content.as_deref(), Some("new system"));
+        assert!(messages[1].content.as_deref().unwrap().contains("QPS 500"));
+    }
+
+    #[test]
+    fn test_full_continuation_appends_to_parent_history() {
+        let parent_messages = vec![
+            build_system_message("old system"),
+            build_assistant_content_message("finished", None),
+        ];
+        let messages = build_continuation_messages(
+            EvalMode::FailureRecovery,
+            ContinueContextMode::Full,
+            "unused system",
+            parent_messages,
+            "QPS 500",
+        );
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1].content.as_deref(), Some("finished"));
+        assert_eq!(messages[2].role, "user");
+        assert!(messages[2].content.as_deref().unwrap().contains("retry"));
     }
 }

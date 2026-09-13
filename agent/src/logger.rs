@@ -19,12 +19,21 @@ pub enum LogEvent<'a> {
         work_dir: &'a str,
         thinking_mode: &'a str,
         reasoning_effort: &'a str,
+        eval_mode: &'a str,
+        scaffold_mode: &'a str,
+        parent_work_dir: &'a str,
+        batch_id: &'a str,
+        run_id: &'a str,
         timestamp: String,
     },
     #[serde(rename = "llm_request")]
     LlmRequest {
         iteration: u32,
         message_count: usize,
+        scaffold_phase: &'a str,
+        tool_names: Vec<String>,
+        tool_count: usize,
+        context_policy: &'a str,
         timestamp: String,
     },
     #[serde(rename = "llm_response")]
@@ -63,10 +72,7 @@ pub enum LogEvent<'a> {
         timestamp: String,
     },
     #[serde(rename = "error")]
-    Error {
-        message: String,
-        timestamp: String,
-    },
+    Error { message: String, timestamp: String },
 }
 
 /// Real-time JSONL logger. Each write is flushed immediately.
@@ -113,22 +119,49 @@ impl AgentLogger {
     }
 
     /// Log session start.
-    pub fn log_session_start(&mut self, model: &str, work_dir: &str, thinking_mode: &str, reasoning_effort: &str) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_session_start(
+        &mut self,
+        model: &str,
+        work_dir: &str,
+        thinking_mode: &str,
+        reasoning_effort: &str,
+        eval_mode: &str,
+        scaffold_mode: &str,
+        parent_work_dir: &str,
+        batch_id: &str,
+        run_id: &str,
+    ) {
         self.log(&LogEvent::SessionStart {
             model,
             work_dir,
             thinking_mode,
             reasoning_effort,
+            eval_mode,
+            scaffold_mode,
+            parent_work_dir,
+            batch_id,
+            run_id,
             timestamp: Utc::now().to_rfc3339(),
         });
     }
 
     /// Log an LLM request (before sending).
-    pub fn log_llm_request(&mut self, message_count: usize) {
+    pub fn log_llm_request(
+        &mut self,
+        message_count: usize,
+        scaffold_phase: &str,
+        tool_names: &[String],
+        context_policy: &str,
+    ) {
         self.iteration += 1;
         self.log(&LogEvent::LlmRequest {
             iteration: self.iteration,
             message_count,
+            scaffold_phase,
+            tool_names: tool_names.to_vec(),
+            tool_count: tool_names.len(),
+            context_policy,
             timestamp: Utc::now().to_rfc3339(),
         });
     }
@@ -154,13 +187,7 @@ impl AgentLogger {
     }
 
     /// Log a tool call (before execution).
-    pub fn log_tool_call(
-        &mut self,
-        index: u32,
-        tool: &str,
-        arguments: &str,
-        tool_call_id: &str,
-    ) {
+    pub fn log_tool_call(&mut self, index: u32, tool: &str, arguments: &str, tool_call_id: &str) {
         self.log(&LogEvent::ToolCallEvent {
             index,
             tool,
@@ -220,7 +247,6 @@ impl AgentLogger {
     }
 }
 
-
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -245,7 +271,17 @@ mod tests {
     fn test_session_start_writes_jsonl() {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
-        logger.log_session_start("gpt-4o", "/tmp/work", "false", "medium");
+        logger.log_session_start(
+            "gpt-4o",
+            "/tmp/work",
+            "false",
+            "medium",
+            "default",
+            "current",
+            "",
+            "",
+            "",
+        );
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = content.trim().lines().collect();
@@ -255,6 +291,7 @@ mod tests {
         assert_eq!(v["event"], "session_start");
         assert_eq!(v["model"], "gpt-4o");
         assert_eq!(v["reasoning_effort"], "medium");
+        assert_eq!(v["eval_mode"], "default");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -262,11 +299,19 @@ mod tests {
     fn test_multiple_events_append() {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
-        logger.log_session_start("test", "/tmp", "false", "medium");
-        logger.log_llm_request(3);
+        logger.log_session_start(
+            "test", "/tmp", "false", "medium", "default", "current", "", "", "",
+        );
+        logger.log_llm_request(3, "promoted", &["read_file".to_string()], "current");
         logger.log_llm_response(true, 2, None, None, 150);
         logger.log_tool_call(1, "read_file", r#"{"path":"a.rs"}"#, "call_1");
-        logger.log_tool_result(1, "read_file", "call_1", &serde_json::json!({"content": "ok"}), 10);
+        logger.log_tool_result(
+            1,
+            "read_file",
+            "call_1",
+            &serde_json::json!({"content": "ok"}),
+            10,
+        );
         logger.log_error("something went wrong");
         logger.log_session_end(5, 50, 30.0, "finished");
 
@@ -288,8 +333,8 @@ mod tests {
     fn test_iteration_increments() {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
-        logger.log_llm_request(1);
-        logger.log_llm_request(2);
+        logger.log_llm_request(1, "bootstrap", &["read_file".to_string()], "bootstrap");
+        logger.log_llm_request(2, "promoted", &["read_file".to_string()], "promoted");
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = content.trim().lines().collect();
@@ -307,7 +352,7 @@ mod tests {
         let mut logger = AgentLogger::new(&dir).unwrap();
         let long_content = "x".repeat(1000);
         let thinking = "Let me think about this...";
-        logger.log_llm_request(1);
+        logger.log_llm_request(1, "promoted", &["read_file".to_string()], "current");
         logger.log_llm_response(false, 0, Some(&long_content), Some(thinking), 50);
 
         let content = std::fs::read_to_string(logger.path()).unwrap();

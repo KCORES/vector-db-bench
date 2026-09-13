@@ -31,7 +31,7 @@ pub fn compute_final_score(benchmark: &BenchmarkResult, recall_threshold: f64) -
 }
 
 /// Sort leaderboard entries by QPS descending; ties broken by recall descending.
-pub fn sort_leaderboard(entries: &mut Vec<LeaderboardEntry>) {
+pub fn sort_leaderboard(entries: &mut [LeaderboardEntry]) {
     entries.sort_by(|a, b| {
         b.qps
             .partial_cmp(&a.qps)
@@ -46,8 +46,7 @@ pub fn sort_leaderboard(entries: &mut Vec<LeaderboardEntry>) {
 
 /// Serialize leaderboard entries to JSON and write to the given path.
 pub fn save_leaderboard(path: &Path, entries: &[LeaderboardEntry]) -> Result<(), String> {
-    let json =
-        serde_json::to_string_pretty(entries).map_err(|e| format!("序列化失败: {}", e))?;
+    let json = serde_json::to_string_pretty(entries).map_err(|e| format!("序列化失败: {}", e))?;
     fs::write(path, json).map_err(|e| format!("写入文件失败: {}", e))
 }
 
@@ -188,7 +187,10 @@ mod tests {
         assert_eq!(deserialized.recall_passed, entry.recall_passed);
         assert_eq!(deserialized.tool_calls_used, entry.tool_calls_used);
         assert!((deserialized.total_time_secs - entry.total_time_secs).abs() < f64::EPSILON);
-        assert_eq!(deserialized.optimization_summary, entry.optimization_summary);
+        assert_eq!(
+            deserialized.optimization_summary,
+            entry.optimization_summary
+        );
     }
 
     // --- save / load roundtrip ---
