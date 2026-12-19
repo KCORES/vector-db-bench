@@ -71,6 +71,10 @@ pub async fn bulk_insert_vectors(
             .json::<BulkInsertResponse>()
             .await?;
 
+        if resp.status != "ok" {
+            return Err(format!("bulk_insert failed with status: {}", resp.status).into());
+        }
+
         total_inserted += resp.inserted;
     }
 

@@ -96,6 +96,12 @@ THINKING_MODE=doubao REASONING_EFFORT=high bash scripts/run_eval.sh
 
 # DeepSeek 系列 — 发送 {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}
 THINKING_MODE=deepseek REASONING_EFFORT=max bash scripts/run_eval.sh
+
+# MiMo 思考模式 + SSE（避免长推理被中间层掐断）
+STREAM=true API_TIMEOUT_SECS=600 THINKING_MODE=openai \
+  MODEL_NAME=mimo-v2.6-pro MODEL_ID=mimo-v2.6-pro \
+  API_URL=https://api.xiaomimimo.com/v1 API_KEY=sk-xxx \
+  bash scripts/run_eval.sh
 ```
 
 脚本会依次执行：
@@ -155,11 +161,15 @@ MODEL_NAME=gemini WORK_DIR=./leaderboard/gemini-turn-1 \
 | `THINKING_MODE` | 否 | `false` | 模型思考/推理参数模式（`false`/`true`/`openai`/`kimi`/`gemini`/`reasoning`/`openai-reasoning`/`doubao`/`deepseek`） |
 | `REASONING_EFFORT` | 否 | `medium` | 推理强度，供支持 effort 风格参数的模型使用，如 `minimal`/`low`/`medium`/`high`/`xhigh` |
 | `API_INTERVAL_MS` | 否 | `0` | LLM API 调用最小间隔（毫秒），用于限速防止 429 |
+| `STREAM` | 否 | `false` | LLM 是否使用 SSE 流式响应（`true`/`false`/`1`/`0`）。为 `true` 时请求带 `stream: true` 和 `stream_options.include_usage`，拼装后再进入 tool call 循环 |
+| `API_TIMEOUT_SECS` | 否 | `600` | 单次 LLM HTTP 请求总超时（秒），含读完响应体。连接超时仍为 15 秒 |
 | `CPU_CORES` | 否 | `0-3` | 服务器进程绑定的 CPU 核心（taskset 格式，空字符串禁用） |
 | `MAX_TOOL_CALLS` | 否 | `50` | 最大工具调用次数，耗尽后自动结束评测 |
 | `WORK_DIR` | 否 | `./workdir` | 模型工作目录（会被清空重建） |
 | `DATA_DIR` | 否 | `./data` | 数据集存放目录 |
 | `RESULTS_DIR` | 否 | `./results` | 结果输出目录 |
+| `SESSION_ID` | 否 | WORK_DIR 目录名 | OpenRouter sticky routing 会话键；resume 时复用 `session_context.json` 里已存的值 |
+| `ENABLE_SESSION_ID` | 否 | `true` | 是否把 `session_id` 写入 Chat Completions 请求体（`true`/`false`/`1`/`0`）。LongCat 等会拒绝该字段的网关设为 `false`；日志里仍保留会话标识 |
 
 `THINKING_MODE` / `REASONING_EFFORT` 的常见组合：
 
@@ -169,6 +179,59 @@ MODEL_NAME=gemini WORK_DIR=./leaderboard/gemini-turn-1 \
 - `THINKING_MODE=reasoning` 或 `openai-reasoning`：发送 `{"reasoning":{"effort":"<REASONING_EFFORT>"}}`
 - `THINKING_MODE=doubao`：发送 `{"reasoning_effort":"<REASONING_EFFORT>"}`
 - `THINKING_MODE=deepseek`：发送 `{"thinking":{"type":"enabled"}, "reasoning_effort":"<REASONING_EFFORT>"}`
+
+### Prompt 缓存观测（DeepSeek）
+
+Agent 默认解析 Chat Completions 响应里的 `usage`，无需新开关。DeepSeek 官方字段为 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`（`prompt_tokens` = hit + miss）。OpenAI 兼容网关若只提供 `prompt_tokens_details.cached_tokens` 也会记入。
+
+每场评测默认发送稳定的顶层 `session_id`（默认 `WORK_DIR` 目录名，可用 `SESSION_ID` / `--session-id` 覆盖；resume 复用已持久化的值），帮助 OpenRouter 把后续请求钉到同一 provider。`session_id` 不进入 messages。`ENABLE_SESSION_ID=false` 时不写入请求体，日志和 `session_context.json` 里的值不变。
+
+当 `MODEL_ID` 大小写不敏感地包含 `anthropic` / `claude` / `sonnet` / `fable` / `opus` / `haiku` 时，Agent 自动附加请求级 `cache_control: {"type":"ephemeral"}`，并在终端打印 `cache_control enabled`。其他模型打印 `cache_control disabled`。
+
+这些参考字段写入：
+
+- `WORK_DIR/eval_log.json`：`model`、`session_id`、`cache_control_enabled`、`cache_control`
+- `WORK_DIR/agent_log.jsonl` 的 `session_start` / `session_end`
+- `results/leaderboard.json` 各条目的 `session_id` / `cache_control_enabled`（不影响 QPS 排名）
+
+每次 LLM 往返自动写入：
+
+- `WORK_DIR/agent_log.jsonl` 的 `llm_request`：`messages_sha256` / `tools_sha256` / `extra_sha256`，以及与上一轮比较的 `prefix_match_prev` / `tools_match_prev`
+- `WORK_DIR/agent_log.jsonl` 的 `llm_response`：`prompt_tokens`、`completion_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、`hit_rate`、`gap_since_prev_s`、`diagnosis`
+- `WORK_DIR/eval_log.json`：`cache_hit_tokens_total`、`cache_miss_tokens_total`、`cache_hit_rate`，以及 `cache` 汇总（按间隔 `<120s` / `≥120s` 分组，并带每轮 `diagnosis`）
+
+某次响应没有 `usage` 时上述 token 字段为 `null`，评测不中断。
+
+`REASONING_EFFORT` 显式设置时，`run_eval.sh` 会把目录名里的 `MODEL_NAME` 换成 `MODEL_NAME(effort)`，例如 `deepseek-v4.1-flash(max)-turn-1`。括号对 bash 是特殊字符，查看日志时必须加引号：
+
+```bash
+cat "./leaderboard/deepseek-v4.1-flash(max)-turn-1/agent_log.jsonl"
+```
+
+若 Agent 报 `error sending request` 或 `unexpected EOF [connect]`，这是 TLS/握手失败（常见于 IPv6 不通），还没到 HTTP。Agent 会把 API 主机钉到 IPv4，并用 rustls；连接失败会快速重试，不再被 `API_INTERVAL_MS` 拖成每次 10 秒。在评测机上仍可先测：
+
+```bash
+curl -v --max-time 20 https://api.deepseek.com/chat/completions
+# 若 IPv6 不通，试 IPv4：
+curl -4 -v --max-time 20 https://api.deepseek.com/v1/chat/completions
+```
+
+连通后再跑评测。也可把 `API_URL` 写成 `https://api.deepseek.com/v1`。
+
+要为缓存分析攒一份干净基线，请**新开 `WORK_DIR`**，不要 resume 没有 usage 的旧会话：
+
+```bash
+MODEL_NAME=deepseek-v4-flash \
+THINKING_MODE=deepseek \
+REASONING_EFFORT=max \
+API_URL=https://api.deepseek.com \
+API_KEY=... \
+MODEL_ID=deepseek-v4-flash \
+WORK_DIR=./leaderboard/deepseek-v4-flash-max-turn-4 \
+bash scripts/run_eval.sh
+```
+
+`diagnosis` 取值：`first_request`、`likely_stable_prefix`、`suffix_miss`、`likely_full_prefix_miss`、`likely_prefix_break`、`prefix_mismatch`、`tools_mismatch`、`no_usage`。
 
 显示名规则：
 
@@ -454,7 +517,7 @@ tail -f workdir/agent_log.jsonl
 cat workdir/agent_log.jsonl
 ```
 
-日志事件类型包括：`session_start`、`llm_request`、`llm_response`、`tool_call`、`tool_result`、`error`、`session_end`。
+日志事件类型包括：`session_start`、`llm_request`、`llm_response`、`tool_call`、`tool_result`、`error`、`session_end`。`llm_response` 在 DeepSeek 等返回 `usage` 时会带上 prompt cache 字段，见上文「Prompt 缓存观测」。
 
 ## 运行测试
 
@@ -495,6 +558,90 @@ MODEL_NAME=qwen3.5-plus CPU_CORES=8-11 THINKING_MODE=openai API_INTERVAL_MS=2000
 - 建议同一 NUMA node 内分配（避免跨 NUMA 内存访问）
 - 端口已自动随机分配，无需手动指定
 - 设置 `CPU_CORES=""` 可禁用 CPU 绑定（不推荐用于正式评测）
+
+## 诊断验证模式
+
+`EVAL_MODE` 用于验证模型在特定工程场景中的行为。模式只增加用户任务约束，
+不修改工具实现，也不会强制拒绝模型的 `finish`：
+
+- `default`：原始评测行为
+- `continuous-opt`：验证达标后是否持续优化
+- `ivfpq`：要求实现 IVF-PQ、ADC 和 f32 rerank
+- `hnsw`：要求实现 HNSW 和多样性邻居选择
+- `failure-recovery`：验证超时、编译失败或 bug 后的恢复能力
+- `best-practices`：组合 checkpoint、rollback 和持续优化约束
+
+示例：
+
+```bash
+EVAL_MODE=continuous-opt MODEL_NAME=... API_URL=... API_KEY=... MODEL_ID=... \
+  bash scripts/run_eval.sh
+```
+
+### 从上一运行继续
+
+`CONTINUE_FROM` 会创建全新的工作目录和 50-call 阶段，来源目录保持只读。
+这与同目录中断恢复的 `resume` 不同：
+
+```bash
+CONTINUE_FROM=./leaderboard/previous-turn \
+CONTINUE_SOURCE=best \
+CONTINUE_CONTEXT=full \
+WORK_DIR=./validation-runs/continued-run \
+WORK_DIR_POLICY=fail \
+EVAL_MODE=failure-recovery \
+MODEL_NAME=... API_URL=... API_KEY=... MODEL_ID=... \
+  bash scripts/run_eval.sh
+```
+
+`CONTINUE_SOURCE` 可选 `best` 或 `current`；`CONTINUE_CONTEXT` 可选 `fresh`
+或 `full`。目标目录已存在时，continuation 默认拒绝覆盖。
+
+### DeepSeek V4 Pro 十二路诊断
+
+复制本地配置模板并只填写 API 地址和密钥：
+
+```bash
+cp scripts/deepseek_v4_pro_0813_validation.local.env.example \
+  scripts/deepseek_v4_pro_0813_validation.local.env
+bash scripts/run_deepseek_v4_pro_0813_validation.sh --dry-run
+bash scripts/run_deepseek_v4_pro_0813_validation.sh
+```
+
+脚本会创建 `validation-runs/deepseek-v4-pro-0813/<batch-id>/`，12 路完全
+并行运行并显示进度。诊断批次不会更新正式 leaderboard。多个 benchmark
+同时运行会竞争内存带宽，因此批次 QPS 只能用于辅助分析，不能直接与正式
+排行榜成绩比较。中断后可使用：
+
+```bash
+bash scripts/run_deepseek_v4_pro_0813_validation.sh --resume-batch <batch-id>
+```
+
+### DeepSeek Scaffold × Stop 3×2 对照
+
+该专项使用同一个本地配置文件
+`scripts/deepseek_v4_pro_0813_validation.local.env`，运行前建议先检查固定
+的 18-run 矩阵：
+
+```bash
+bash scripts/run_deepseek_v4_pro_0813_scaffold_stop_3x2.sh --dry-run
+bash scripts/run_deepseek_v4_pro_0813_scaffold_stop_3x2.sh
+```
+
+脚本测试 `current`、`anchored-rw`、`dsh-aligned` 三种 scaffold 与
+`default`、`continuous-opt` 两种停止提示，每格重复 3 次。18 次 fresh run
+按三个波次执行，每波并行 6 次；结果保存到
+`validation-runs/deepseek-v4-pro-0813/scaffold-stop-3x2/<batch-id>/`，不会更新
+正式 leaderboard。中断后使用：
+
+```bash
+bash scripts/run_deepseek_v4_pro_0813_scaffold_stop_3x2.sh \
+  --resume-batch <batch-id>
+```
+
+`dsh-aligned` 固定使用 DSH Minimal persona 和首轮
+`bash`/`str_replace_editor` API schema，但命令与文件操作由本项目安全适配器
+执行，因此它不是原生 DSH runtime。
 
 ## 常见问题
 

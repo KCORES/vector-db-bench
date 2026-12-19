@@ -20,12 +20,16 @@
 #   THINKING_MODE   - 模型思考/推理参数模式（默认: false，可选: true/openai/kimi/gemini/reasoning/doubao/deepseek）
 #   REASONING_EFFORT- 推理强度，供支持 effort 风格参数的模型使用（默认: medium，如 low/medium/high/xhigh）
 #   API_INTERVAL_MS - LLM API 调用最小间隔毫秒数，用于限速（默认: 0，不限速）
+#   STREAM          - LLM 是否使用 SSE 流式响应（默认: false，可选: true/false/1/0）
+#   API_TIMEOUT_SECS- 单次 LLM HTTP 请求总超时秒数，含读完响应体（默认: 600）
 #   CPU_CORES       - 服务器绑定的 CPU 核心，taskset 格式（默认: 0-3，空字符串禁用）
 #   WORK_DIR        - 模型工作目录（默认: ./workdir，会被清空重建）
 #   DATA_DIR        - 数据集目录（默认: ./data）
 #   RESULTS_DIR     - 结果输出目录（默认: ./results）
 #   MAX_TOOL_CALLS  - 最大工具调用次数（默认: 50）
 #   SCAFFOLD_MODE   - 首轮工具脚手架（默认: current）
+#   SESSION_ID      - OpenRouter sticky session_id（可选；未设则用 WORK_DIR 目录名）
+#   ENABLE_SESSION_ID - 是否把 session_id 写入请求体（默认: true，可选: true/false/1/0）
 #
 # Usage:
 #   MODEL_NAME=gpt-4o API_URL=https://api.openai.com/v1 API_KEY=sk-xxx MODEL_ID=gpt-4o \
@@ -79,6 +83,13 @@ RESULTS_DIR="${RESULTS_DIR:-${PROJECT_ROOT}/results}"
 THINKING_MODE="${THINKING_MODE:-false}"
 REASONING_EFFORT="${REASONING_EFFORT:-medium}"
 API_INTERVAL_MS="${API_INTERVAL_MS:-0}"
+STREAM="${STREAM:-false}"
+case "$(echo "${STREAM}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) STREAM=true ;;
+    0|false|no|off|"") STREAM=false ;;
+    *) echo "[run_eval] ERROR: STREAM must be true, false, 1, or 0 (got '${STREAM}')" >&2; exit 1 ;;
+esac
+API_TIMEOUT_SECS="${API_TIMEOUT_SECS:-600}"
 CPU_CORES="${CPU_CORES:-0-3}"
 MAX_TOOL_CALLS="${MAX_TOOL_CALLS:-50}"
 DEBUG="${DEBUG:-false}"
@@ -94,6 +105,13 @@ SKIP_PREP="${SKIP_PREP:-false}"
 SKIP_COLLECT="${SKIP_COLLECT:-false}"
 BATCH_ID="${BATCH_ID:-}"
 RUN_ID="${RUN_ID:-}"
+SESSION_ID="${SESSION_ID:-}"
+ENABLE_SESSION_ID="${ENABLE_SESSION_ID:-true}"
+case "$(echo "${ENABLE_SESSION_ID}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) ENABLE_SESSION_ID=true ;;
+    0|false|no|off) ENABLE_SESSION_ID=false ;;
+    *) echo "[run_eval] ERROR: ENABLE_SESSION_ID must be true, false, 1, or 0 (got '${ENABLE_SESSION_ID}')" >&2; exit 1 ;;
+esac
 
 THINKING_MODE_NORMALIZED="$(echo "${THINKING_MODE}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')"
 MODEL_DISPLAY_NAME="${MODEL_NAME}"
@@ -362,6 +380,12 @@ step_run_agent() {
         log "  Continue from: ${CONTINUE_FROM} (${CONTINUE_SOURCE}/${CONTINUE_CONTEXT})"
     fi
 
+    local session_id_args=()
+    if [[ -n "${SESSION_ID}" ]]; then
+        session_id_args=(--session-id "${SESSION_ID}")
+        log "  Session ID: ${SESSION_ID}"
+    fi
+
     "${AGENT_BIN}" \
         --api-url "${API_URL}" \
         --api-key "${API_KEY}" \
@@ -372,6 +396,8 @@ step_run_agent() {
         --thinking-mode "${THINKING_MODE}" \
         --reasoning-effort "${REASONING_EFFORT}" \
         --api-interval-ms "${API_INTERVAL_MS}" \
+        --stream "${STREAM}" \
+        --api-timeout-secs "${API_TIMEOUT_SECS}" \
         --data-dir "${DATA_DIR}" \
         --benchmark-bin "${BENCHMARK_BIN}" \
         --cpu-cores "${CPU_CORES}" \
@@ -380,6 +406,8 @@ step_run_agent() {
         --scaffold-mode "${SCAFFOLD_MODE}" \
         --batch-id "${BATCH_ID}" \
         --run-id "${RUN_ID}" \
+        --enable-session-id "${ENABLE_SESSION_ID}" \
+        "${session_id_args[@]}" \
         "${continuation_args[@]}" \
         ${debug_flag} \
         ${resume_flag} \
@@ -566,6 +594,9 @@ main() {
         log "Reasoning:   ${REASONING_EFFORT} (default)"
     fi
     log "API interval:${API_INTERVAL_MS}ms"
+    log "Stream:      ${STREAM}"
+    log "Send session_id: ${ENABLE_SESSION_ID}"
+    log "API timeout: ${API_TIMEOUT_SECS}s"
     log "CPU cores:   ${CPU_CORES}"
     log "Max tools:   ${MAX_TOOL_CALLS}"
     log "Eval mode:   ${EVAL_MODE}"
@@ -573,6 +604,9 @@ main() {
     log "Data dir:    ${DATA_DIR}"
     log "Work dir:    ${WORK_DIR}"
     log "Results dir: ${RESULTS_DIR}"
+    if [[ "${WORK_DIR}" == *"("* || "${WORK_DIR}" == *" "* ]]; then
+        log "  Shell tip: quote WORK_DIR, e.g. cat \"${WORK_DIR}/agent_log.jsonl\""
+    fi
     log "=========================================="
 
     if [[ "${SKIP_PREP}" != "true" ]]; then

@@ -19,6 +19,7 @@ pub struct SearchRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchResult {
     pub id: u64,
+    #[allow(dead_code)]
     pub distance: f64,
 }
 

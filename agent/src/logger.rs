@@ -24,6 +24,8 @@ pub enum LogEvent<'a> {
         parent_work_dir: &'a str,
         batch_id: &'a str,
         run_id: &'a str,
+        session_id: &'a str,
+        cache_control_enabled: bool,
         timestamp: String,
     },
     #[serde(rename = "llm_request")]
@@ -34,6 +36,12 @@ pub enum LogEvent<'a> {
         tool_names: Vec<String>,
         tool_count: usize,
         context_policy: &'a str,
+        messages_sha256: Option<String>,
+        tools_sha256: Option<String>,
+        extra_sha256: Option<String>,
+        prefix_match_prev: Option<bool>,
+        tools_match_prev: Option<bool>,
+        extra_match_prev: Option<bool>,
         timestamp: String,
     },
     #[serde(rename = "llm_response")]
@@ -44,6 +52,13 @@ pub enum LogEvent<'a> {
         content: Option<String>,
         thinking_content: Option<String>,
         duration_ms: u64,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        prompt_cache_hit_tokens: Option<u64>,
+        prompt_cache_miss_tokens: Option<u64>,
+        hit_rate: Option<f64>,
+        gap_since_prev_s: Option<f64>,
+        diagnosis: Option<String>,
         timestamp: String,
     },
     #[serde(rename = "tool_call")]
@@ -69,10 +84,36 @@ pub enum LogEvent<'a> {
         tool_calls_total: u32,
         elapsed_secs: f64,
         reason: &'a str,
+        session_id: &'a str,
+        cache_control_enabled: bool,
         timestamp: String,
     },
     #[serde(rename = "error")]
     Error { message: String, timestamp: String },
+}
+
+/// Prefix hashes recorded on each LLM request for cache-stability analysis.
+#[derive(Debug, Clone, Default)]
+pub struct RequestPrefixLog {
+    pub messages_sha256: Option<String>,
+    pub tools_sha256: Option<String>,
+    pub extra_sha256: Option<String>,
+    pub prefix_match_prev: Option<bool>,
+    pub tools_match_prev: Option<bool>,
+    pub extra_match_prev: Option<bool>,
+}
+
+/// Token / cache usage recorded on each LLM response. Null when the API
+/// omitted `usage` (non-DeepSeek or parse failure).
+#[derive(Debug, Clone, Default)]
+pub struct LlmUsageLog {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub prompt_cache_hit_tokens: Option<u64>,
+    pub prompt_cache_miss_tokens: Option<u64>,
+    pub hit_rate: Option<f64>,
+    pub gap_since_prev_s: Option<f64>,
+    pub diagnosis: Option<String>,
 }
 
 /// Real-time JSONL logger. Each write is flushed immediately.
@@ -131,6 +172,8 @@ impl AgentLogger {
         parent_work_dir: &str,
         batch_id: &str,
         run_id: &str,
+        session_id: &str,
+        cache_control_enabled: bool,
     ) {
         self.log(&LogEvent::SessionStart {
             model,
@@ -142,6 +185,8 @@ impl AgentLogger {
             parent_work_dir,
             batch_id,
             run_id,
+            session_id,
+            cache_control_enabled,
             timestamp: Utc::now().to_rfc3339(),
         });
     }
@@ -153,6 +198,7 @@ impl AgentLogger {
         scaffold_phase: &str,
         tool_names: &[String],
         context_policy: &str,
+        prefix: &RequestPrefixLog,
     ) {
         self.iteration += 1;
         self.log(&LogEvent::LlmRequest {
@@ -162,6 +208,12 @@ impl AgentLogger {
             tool_names: tool_names.to_vec(),
             tool_count: tool_names.len(),
             context_policy,
+            messages_sha256: prefix.messages_sha256.clone(),
+            tools_sha256: prefix.tools_sha256.clone(),
+            extra_sha256: prefix.extra_sha256.clone(),
+            prefix_match_prev: prefix.prefix_match_prev,
+            tools_match_prev: prefix.tools_match_prev,
+            extra_match_prev: prefix.extra_match_prev,
             timestamp: Utc::now().to_rfc3339(),
         });
     }
@@ -174,6 +226,7 @@ impl AgentLogger {
         content: Option<&str>,
         thinking_content: Option<&str>,
         duration_ms: u64,
+        usage: &LlmUsageLog,
     ) {
         self.log(&LogEvent::LlmResponse {
             iteration: self.iteration,
@@ -182,6 +235,13 @@ impl AgentLogger {
             content: content.map(|c| c.to_string()),
             thinking_content: thinking_content.map(|c| c.to_string()),
             duration_ms,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
+            prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
+            hit_rate: usage.hit_rate,
+            gap_since_prev_s: usage.gap_since_prev_s,
+            diagnosis: usage.diagnosis.clone(),
             timestamp: Utc::now().to_rfc3339(),
         });
     }
@@ -223,12 +283,16 @@ impl AgentLogger {
         tool_calls_total: u32,
         elapsed_secs: f64,
         reason: &str,
+        session_id: &str,
+        cache_control_enabled: bool,
     ) {
         self.log(&LogEvent::SessionEnd {
             tool_calls_used,
             tool_calls_total,
             elapsed_secs,
             reason,
+            session_id,
+            cache_control_enabled,
             timestamp: Utc::now().to_rfc3339(),
         });
     }
@@ -281,6 +345,8 @@ mod tests {
             "",
             "",
             "",
+            "gpt-4o-turn-1",
+            false,
         );
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
@@ -292,6 +358,8 @@ mod tests {
         assert_eq!(v["model"], "gpt-4o");
         assert_eq!(v["reasoning_effort"], "medium");
         assert_eq!(v["eval_mode"], "default");
+        assert_eq!(v["session_id"], "gpt-4o-turn-1");
+        assert_eq!(v["cache_control_enabled"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -300,10 +368,26 @@ mod tests {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
         logger.log_session_start(
-            "test", "/tmp", "false", "medium", "default", "current", "", "", "",
+            "test",
+            "/tmp",
+            "false",
+            "medium",
+            "default",
+            "current",
+            "",
+            "",
+            "",
+            "test-session",
+            false,
         );
-        logger.log_llm_request(3, "promoted", &["read_file".to_string()], "current");
-        logger.log_llm_response(true, 2, None, None, 150);
+        logger.log_llm_request(
+            3,
+            "promoted",
+            &["read_file".to_string()],
+            "current",
+            &RequestPrefixLog::default(),
+        );
+        logger.log_llm_response(true, 2, None, None, 150, &LlmUsageLog::default());
         logger.log_tool_call(1, "read_file", r#"{"path":"a.rs"}"#, "call_1");
         logger.log_tool_result(
             1,
@@ -313,7 +397,7 @@ mod tests {
             10,
         );
         logger.log_error("something went wrong");
-        logger.log_session_end(5, 50, 30.0, "finished");
+        logger.log_session_end(5, 50, 30.0, "finished", "test-session", false);
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = content.trim().lines().collect();
@@ -333,8 +417,20 @@ mod tests {
     fn test_iteration_increments() {
         let dir = temp_dir();
         let mut logger = AgentLogger::new(&dir).unwrap();
-        logger.log_llm_request(1, "bootstrap", &["read_file".to_string()], "bootstrap");
-        logger.log_llm_request(2, "promoted", &["read_file".to_string()], "promoted");
+        logger.log_llm_request(
+            1,
+            "bootstrap",
+            &["read_file".to_string()],
+            "bootstrap",
+            &RequestPrefixLog::default(),
+        );
+        logger.log_llm_request(
+            2,
+            "promoted",
+            &["read_file".to_string()],
+            "promoted",
+            &RequestPrefixLog::default(),
+        );
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = content.trim().lines().collect();
@@ -352,8 +448,29 @@ mod tests {
         let mut logger = AgentLogger::new(&dir).unwrap();
         let long_content = "x".repeat(1000);
         let thinking = "Let me think about this...";
-        logger.log_llm_request(1, "promoted", &["read_file".to_string()], "current");
-        logger.log_llm_response(false, 0, Some(&long_content), Some(thinking), 50);
+        logger.log_llm_request(
+            1,
+            "promoted",
+            &["read_file".to_string()],
+            "current",
+            &RequestPrefixLog::default(),
+        );
+        logger.log_llm_response(
+            false,
+            0,
+            Some(&long_content),
+            Some(thinking),
+            50,
+            &LlmUsageLog {
+                prompt_tokens: Some(1000),
+                completion_tokens: Some(20),
+                prompt_cache_hit_tokens: Some(800),
+                prompt_cache_miss_tokens: Some(200),
+                hit_rate: Some(0.8),
+                gap_since_prev_s: Some(12.5),
+                diagnosis: Some("likely_stable_prefix".to_string()),
+            },
+        );
 
         let content = std::fs::read_to_string(logger.path()).unwrap();
         let lines: Vec<&str> = content.trim().lines().collect();
@@ -364,6 +481,11 @@ mod tests {
         // Thinking content is present
         let logged_thinking = v["thinking_content"].as_str().unwrap();
         assert_eq!(logged_thinking, thinking);
+        assert_eq!(v["prompt_tokens"], 1000);
+        assert_eq!(v["prompt_cache_hit_tokens"], 800);
+        assert_eq!(v["prompt_cache_miss_tokens"], 200);
+        assert!((v["hit_rate"].as_f64().unwrap() - 0.8).abs() < 1e-9);
+        assert_eq!(v["diagnosis"], "likely_stable_prefix");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

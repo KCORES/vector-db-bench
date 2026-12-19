@@ -1,4 +1,5 @@
 mod bench_tools;
+mod cache;
 mod eval_mode;
 mod evaluator;
 mod logger;
@@ -10,10 +11,11 @@ mod tools;
 use clap::Parser;
 use eval_mode::{ContinueContextMode, EvalMode};
 use serde::{Deserialize, Serialize};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use logger::AgentLogger;
+use logger::{AgentLogger, LlmUsageLog, RequestPrefixLog};
 use scaffold::{
     tool_names, validate_dsh_fixtures, ScaffoldMode, ScaffoldPhase, DSH_ADAPTER_POLICY,
     DSH_FIXTURE_SYSTEM_SHA256, DSH_FIXTURE_TOOLS_SHA256, DSH_HARNESS_COMMIT,
@@ -70,6 +72,23 @@ struct Args {
     /// 0 means no delay (default: 0).
     #[arg(long, default_value = "0")]
     api_interval_ms: u64,
+
+    /// Request SSE streaming (`stream: true`) from the LLM API.
+    /// Accepts true/false/1/0 via `--stream` or the `STREAM` environment variable.
+    /// Default: false (one-shot JSON response).
+    #[arg(
+        long,
+        env = "STREAM",
+        default_value_t = false,
+        value_parser = parse_bool_flag,
+        action = clap::ArgAction::Set
+    )]
+    stream: bool,
+
+    /// Total timeout in seconds for each LLM HTTP request, including the response body.
+    /// Env: `API_TIMEOUT_SECS`. Default: 600. Connect timeout stays at 15s.
+    #[arg(long, env = "API_TIMEOUT_SECS", default_value_t = 600)]
+    api_timeout_secs: u64,
 
     /// Path to data directory containing base_vectors, query_vectors, ground_truth
     #[arg(long)]
@@ -138,6 +157,23 @@ struct Args {
     /// Optional run identifier within a validation batch.
     #[arg(long, default_value = "")]
     run_id: String,
+
+    /// Stable OpenRouter sticky-routing key for this eval run.
+    /// Defaults to the work_dir folder name. Resume reuses the persisted value.
+    #[arg(long, env = "SESSION_ID")]
+    session_id: Option<String>,
+
+    /// Send top-level `session_id` on Chat Completions requests.
+    /// Accepts true/false/1/0 via `--enable-session-id` or `ENABLE_SESSION_ID`.
+    /// Default: true. Set false for gateways that reject the field.
+    #[arg(
+        long,
+        env = "ENABLE_SESSION_ID",
+        default_value_t = true,
+        value_parser = parse_bool_flag,
+        action = clap::ArgAction::Set
+    )]
+    enable_session_id: bool,
 }
 
 // ─── OpenAI API types ────────────────────────────────────────────────────────
@@ -176,13 +212,24 @@ struct ChatRequest {
     messages: Vec<ChatMessage>,
     tools: Vec<serde_json::Value>,
     tool_choice: String,
+    /// Omitted when false so non-streaming requests stay byte-compatible.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
     #[serde(flatten)]
-    extra_body: std::collections::HashMap<String, serde_json::Value>,
+    extra_body: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<cache::TokenUsage>,
+}
+
+#[derive(Debug)]
+struct LlmOutput {
+    message: ChatResponseMessage,
+    usage: Option<cache::TokenUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,8 +267,8 @@ fn normalize_thinking_mode(thinking_mode: &str) -> String {
 fn build_thinking_extra(
     thinking_mode: &str,
     reasoning_effort: &str,
-) -> std::collections::HashMap<String, serde_json::Value> {
-    let mut extra = std::collections::HashMap::new();
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let mut extra = std::collections::BTreeMap::new();
     match normalize_thinking_mode(thinking_mode).as_str() {
         "false" | "off" | "none" => {}
         "true" | "openai" => {
@@ -273,6 +320,305 @@ fn build_thinking_extra(
     extra
 }
 
+fn build_request_extra(
+    thinking_mode: &str,
+    reasoning_effort: &str,
+    session_id: &str,
+    session_id_enabled: bool,
+    cache_control_enabled: bool,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let mut extra = build_thinking_extra(thinking_mode, reasoning_effort);
+    cache::apply_gateway_extra(
+        &mut extra,
+        session_id,
+        session_id_enabled,
+        cache_control_enabled,
+    );
+    extra
+}
+
+fn chat_completions_url(api_url: &str) -> String {
+    let base = api_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut msg = err.to_string();
+    let mut current = std::error::Error::source(err);
+    while let Some(source) = current {
+        msg.push_str(" :: ");
+        msg.push_str(&source.to_string());
+        current = source.source();
+    }
+    if err.is_connect() {
+        msg.push_str(" [connect]");
+    }
+    if err.is_timeout() {
+        msg.push_str(" [timeout]");
+    }
+    if err.is_request() {
+        msg.push_str(" [request]");
+    }
+    msg
+}
+
+fn retry_backoff_ms(attempt: u32, api_interval_ms: u64, connect_error: bool) -> u64 {
+    if connect_error {
+        // Connect/TLS EOF is usually IPv6 or handshake flake — retry quickly.
+        500u64.saturating_mul(1u64 << attempt.min(4)).min(8_000)
+    } else {
+        (2u64.pow(attempt) * 1000).max(api_interval_ms)
+    }
+}
+
+fn pin_ipv4_host(
+    builder: reqwest::ClientBuilder,
+    api_url: &str,
+) -> reqwest::ClientBuilder {
+    let Ok(parsed) = reqwest::Url::parse(api_url) else {
+        return builder;
+    };
+    let Some(host) = parsed.host_str() else {
+        return builder;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return builder;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => {
+            if let Some(v4) = addrs.filter(|addr| addr.is_ipv4()).next() {
+                eprintln!("[agent] Pinning {host} to IPv4 {v4}");
+                return builder.resolve(host, v4);
+            }
+            eprintln!("[agent] No IPv4 address found for {host}");
+        }
+        Err(error) => {
+            eprintln!("[agent] DNS lookup failed for {host}: {error}");
+        }
+    }
+    builder
+}
+
+fn build_http_client(api_url: &str, timeout_secs: u64) -> reqwest::Client {
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let connect_timeout = std::time::Duration::from_secs(15);
+    let builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .tcp_nodelay(true)
+        .tls_sni(true);
+    let builder = pin_ipv4_host(builder, api_url);
+    builder.build().unwrap_or_else(|error| {
+        eprintln!("[agent] rustls/IPv4 client failed ({error}), falling back");
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Parse `STREAM` / `--stream` values. Accepts true/false/1/0 (case-insensitive).
+fn parse_bool_flag(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("expected true/false/1/0, got '{other}'")),
+    }
+}
+
+/// Ask the gateway to include token usage on the final SSE chunk.
+fn apply_stream_request_options(
+    extra_body: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    stream: bool,
+) {
+    if stream {
+        extra_body.insert(
+            "stream_options".to_string(),
+            serde_json::json!({"include_usage": true}),
+        );
+    }
+}
+
+#[derive(Default)]
+struct StreamingToolCall {
+    id: String,
+    call_type: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct SseAccumulator {
+    role: String,
+    content: String,
+    has_content: bool,
+    reasoning_content: String,
+    has_reasoning_content: bool,
+    reasoning: String,
+    has_reasoning: bool,
+    tool_calls: Vec<StreamingToolCall>,
+    usage: Option<cache::TokenUsage>,
+}
+
+fn append_stream_text(buf: &mut String, seen: &mut bool, value: Option<&serde_json::Value>) {
+    if let Some(text) = value.and_then(|item| item.as_str()) {
+        buf.push_str(text);
+        *seen = true;
+    }
+}
+
+fn merge_stream_tool_call(slots: &mut Vec<StreamingToolCall>, call: &serde_json::Value) {
+    let index = call
+        .get("index")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as usize;
+    if slots.len() <= index {
+        slots.resize_with(index + 1, StreamingToolCall::default);
+    }
+    let slot = &mut slots[index];
+    if let Some(id) = call.get("id").and_then(|value| value.as_str()) {
+        if !id.is_empty() && slot.id.is_empty() {
+            slot.id = id.to_string();
+        }
+    }
+    if let Some(call_type) = call.get("type").and_then(|value| value.as_str()) {
+        if !call_type.is_empty() && slot.call_type.is_empty() {
+            slot.call_type = call_type.to_string();
+        }
+    }
+    if let Some(function) = call.get("function") {
+        if let Some(name) = function.get("name").and_then(|value| value.as_str()) {
+            if !name.is_empty() {
+                slot.name.push_str(name);
+            }
+        }
+        if let Some(arguments) = function.get("arguments").and_then(|value| value.as_str()) {
+            slot.arguments.push_str(arguments);
+        }
+    }
+}
+
+fn apply_sse_chunk(acc: &mut SseAccumulator, value: &serde_json::Value) {
+    if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+        if let Ok(parsed) = serde_json::from_value::<cache::TokenUsage>(usage.clone()) {
+            acc.usage = Some(parsed);
+        }
+    }
+    let Some(choices) = value.get("choices").and_then(|choices| choices.as_array()) else {
+        return;
+    };
+    for choice in choices {
+        let delta = choice
+            .get("delta")
+            .or_else(|| choice.get("message"))
+            .unwrap_or(&serde_json::Value::Null);
+        if let Some(role) = delta.get("role").and_then(|role| role.as_str()) {
+            if !role.is_empty() {
+                acc.role = role.to_string();
+            }
+        }
+        append_stream_text(&mut acc.content, &mut acc.has_content, delta.get("content"));
+        append_stream_text(
+            &mut acc.reasoning_content,
+            &mut acc.has_reasoning_content,
+            delta.get("reasoning_content"),
+        );
+        append_stream_text(
+            &mut acc.reasoning,
+            &mut acc.has_reasoning,
+            delta.get("reasoning"),
+        );
+        if let Some(calls) = delta.get("tool_calls").and_then(|calls| calls.as_array()) {
+            for call in calls {
+                merge_stream_tool_call(&mut acc.tool_calls, call);
+            }
+        }
+    }
+}
+
+/// Parse an OpenAI-compatible SSE body into one assistant message plus usage.
+fn assemble_sse_chat_response(
+    body: &str,
+) -> Result<(ChatResponseMessage, Option<cache::TokenUsage>), String> {
+    let mut acc = SseAccumulator::default();
+    let mut saw_data = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(data).map_err(|error| format!("invalid SSE JSON: {error}"))?;
+        saw_data = true;
+        apply_sse_chunk(&mut acc, &value);
+    }
+    if !saw_data {
+        return Err("SSE stream contained no data chunks".to_string());
+    }
+
+    let tool_calls: Vec<ToolCallMessage> = acc
+        .tool_calls
+        .into_iter()
+        .filter(|call| !call.id.is_empty() || !call.name.is_empty() || !call.arguments.is_empty())
+        .map(|call| ToolCallMessage {
+            id: call.id,
+            call_type: if call.call_type.is_empty() {
+                "function".to_string()
+            } else {
+                call.call_type
+            },
+            function: FunctionCall {
+                name: call.name,
+                arguments: call.arguments,
+            },
+        })
+        .collect();
+    let has_message = acc.has_content
+        || acc.has_reasoning_content
+        || acc.has_reasoning
+        || !tool_calls.is_empty();
+    if !has_message {
+        return Err("SSE stream produced an empty assistant message".to_string());
+    }
+
+    Ok((
+        ChatResponseMessage {
+            role: if acc.role.is_empty() {
+                "assistant".to_string()
+            } else {
+                acc.role
+            },
+            content: acc.has_content.then_some(acc.content),
+            tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+            reasoning_content: acc.has_reasoning_content.then_some(acc.reasoning_content),
+            reasoning: acc.has_reasoning.then_some(acc.reasoning),
+        },
+        acc.usage,
+    ))
+}
+
+async fn read_response_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Call the LLM API with retry logic and exponential backoff.
 /// `api_interval_ms` is used as the minimum retry backoff for 429 errors.
 #[allow(clippy::too_many_arguments)]
@@ -284,18 +630,20 @@ async fn call_llm(
     model: &str,
     messages: &[ChatMessage],
     tools: &[serde_json::Value],
-    thinking_mode: &str,
-    reasoning_effort: &str,
+    mut extra_body: std::collections::BTreeMap<String, serde_json::Value>,
     api_interval_ms: u64,
     debug: bool,
-) -> Result<ChatResponseMessage, String> {
-    let url = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+    stream: bool,
+) -> Result<LlmOutput, String> {
+    let url = chat_completions_url(api_url);
+    apply_stream_request_options(&mut extra_body, stream);
     let request_body = ChatRequest {
         model: model.to_string(),
         messages: messages.to_vec(),
         tools: tools.to_vec(),
         tool_choice: "auto".to_string(),
-        extra_body: build_thinking_extra(thinking_mode, reasoning_effort),
+        stream,
+        extra_body,
     };
 
     if debug {
@@ -312,20 +660,6 @@ async fn call_llm(
     }
 
     for attempt in 0..MAX_RETRIES {
-        if attempt > 0 {
-            // Use the larger of exponential backoff or api_interval_ms
-            let exp_backoff_ms = 2u64.pow(attempt) * 1000;
-            let backoff_ms = exp_backoff_ms.max(api_interval_ms);
-            let backoff = std::time::Duration::from_millis(backoff_ms);
-            eprintln!(
-                "[agent] Retry attempt {}/{} after {}ms",
-                attempt + 1,
-                MAX_RETRIES,
-                backoff_ms,
-            );
-            tokio::time::sleep(backoff).await;
-        }
-
         let mut request = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
@@ -348,21 +682,96 @@ async fn call_llm(
                         &body[..body.len().min(2000)]
                     );
                     if attempt < MAX_RETRIES - 1 {
+                        let backoff_ms = retry_backoff_ms(attempt + 1, api_interval_ms, false);
+                        eprintln!(
+                            "[agent] Retry attempt {}/{} after {}ms",
+                            attempt + 2,
+                            MAX_RETRIES,
+                            backoff_ms,
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
                     return Err(format!("LLM API error (status {}): {}", status, body));
                 }
 
+                if stream {
+                    match read_response_bytes(resp).await {
+                        Ok(bytes) => {
+                            let text = String::from_utf8_lossy(&bytes);
+                            match assemble_sse_chat_response(&text) {
+                                Ok((message, usage)) => {
+                                    return Ok(LlmOutput { message, usage });
+                                }
+                                Err(e) => {
+                                    eprintln!("[agent] Failed to parse SSE response: {}", e);
+                                    if attempt < MAX_RETRIES - 1 {
+                                        let backoff_ms =
+                                            retry_backoff_ms(attempt + 1, api_interval_ms, false);
+                                        eprintln!(
+                                            "[agent] Retry attempt {}/{} after {}ms",
+                                            attempt + 2,
+                                            MAX_RETRIES,
+                                            backoff_ms,
+                                        );
+                                        tokio::time::sleep(std::time::Duration::from_millis(
+                                            backoff_ms,
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
+                                    return Err(format!("Failed to parse SSE response: {}", e));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[agent] LLM API stream read failed ({url}): {}",
+                                format_reqwest_error(&e)
+                            );
+                            if attempt < MAX_RETRIES - 1 {
+                                let backoff_ms =
+                                    retry_backoff_ms(attempt + 1, api_interval_ms, e.is_connect());
+                                eprintln!(
+                                    "[agent] Retry attempt {}/{} after {}ms",
+                                    attempt + 2,
+                                    MAX_RETRIES,
+                                    backoff_ms,
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
+                                    .await;
+                                continue;
+                            }
+                            return Err(format!(
+                                "LLM API stream read failed after {} retries ({url}): {}",
+                                MAX_RETRIES,
+                                format_reqwest_error(&e)
+                            ));
+                        }
+                    }
+                }
+
                 match resp.json::<ChatResponse>().await {
                     Ok(chat_resp) => {
                         if let Some(choice) = chat_resp.choices.into_iter().next() {
-                            return Ok(choice.message);
+                            return Ok(LlmOutput {
+                                message: choice.message,
+                                usage: chat_resp.usage,
+                            });
                         }
                         return Err("LLM API returned empty choices".to_string());
                     }
                     Err(e) => {
                         eprintln!("[agent] Failed to parse LLM response: {}", e);
                         if attempt < MAX_RETRIES - 1 {
+                            let backoff_ms = retry_backoff_ms(attempt + 1, api_interval_ms, false);
+                            eprintln!(
+                                "[agent] Retry attempt {}/{} after {}ms",
+                                attempt + 2,
+                                MAX_RETRIES,
+                                backoff_ms,
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                             continue;
                         }
                         return Err(format!("Failed to parse LLM response: {}", e));
@@ -370,13 +779,26 @@ async fn call_llm(
                 }
             }
             Err(e) => {
-                eprintln!("[agent] LLM API request failed: {}", e);
+                eprintln!(
+                    "[agent] LLM API request failed ({url}): {}",
+                    format_reqwest_error(&e)
+                );
                 if attempt < MAX_RETRIES - 1 {
+                    let backoff_ms =
+                        retry_backoff_ms(attempt + 1, api_interval_ms, e.is_connect());
+                    eprintln!(
+                        "[agent] Retry attempt {}/{} after {}ms",
+                        attempt + 2,
+                        MAX_RETRIES,
+                        backoff_ms,
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
                 return Err(format!(
-                    "LLM API request failed after {} retries: {}",
-                    MAX_RETRIES, e
+                    "LLM API request failed after {} retries ({url}): {}",
+                    MAX_RETRIES,
+                    format_reqwest_error(&e)
                 ));
             }
         }
@@ -569,6 +991,75 @@ fn build_continuation_messages(
     }
 }
 
+fn request_prefix_log(check: &cache::PrefixCheck) -> RequestPrefixLog {
+    RequestPrefixLog {
+        messages_sha256: Some(check.snapshot.messages_sha256.clone()),
+        tools_sha256: Some(check.snapshot.tools_sha256.clone()),
+        extra_sha256: Some(check.snapshot.extra_sha256.clone()),
+        prefix_match_prev: check.prefix_match_prev,
+        tools_match_prev: check.tools_match_prev,
+        extra_match_prev: check.extra_match_prev,
+    }
+}
+
+fn usage_log_from_sample(sample: &cache::CacheSample) -> LlmUsageLog {
+    LlmUsageLog {
+        prompt_tokens: sample.prompt_tokens,
+        completion_tokens: sample.completion_tokens,
+        prompt_cache_hit_tokens: sample.prompt_cache_hit_tokens,
+        prompt_cache_miss_tokens: sample.prompt_cache_miss_tokens,
+        hit_rate: sample.hit_rate,
+        gap_since_prev_s: sample.gap_since_prev_s,
+        diagnosis: Some(sample.diagnosis.clone()),
+    }
+}
+
+fn inspect_request_prefix(
+    cache_stats: &cache::CacheStats,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+    extra_body: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> cache::PrefixCheck {
+    let prev_len = cache_stats
+        .last_prefix
+        .as_ref()
+        .map(|prev| prev.message_count)
+        .unwrap_or(0);
+    cache::check_prefix(
+        cache_stats.last_prefix.as_ref(),
+        messages.len(),
+        cache::stable_json_sha256(&messages),
+        cache::stable_json_sha256(&tools),
+        cache::stable_json_sha256(extra_body),
+        cache::messages_prefix_sha256(messages, prev_len),
+    )
+}
+
+fn record_llm_round(
+    cache_stats: &mut cache::CacheStats,
+    logger: &mut AgentLogger,
+    iteration: u32,
+    has_tool_calls: bool,
+    tool_call_count: usize,
+    content: Option<&str>,
+    thinking_content: Option<&str>,
+    duration_ms: u64,
+    usage: Option<&cache::TokenUsage>,
+    gap_since_prev_s: Option<f64>,
+    prefix: &cache::PrefixCheck,
+) {
+    let sample = cache::build_sample(iteration, usage, gap_since_prev_s, prefix);
+    logger.log_llm_response(
+        has_tool_calls,
+        tool_call_count,
+        content,
+        thinking_content,
+        duration_ms,
+        &usage_log_from_sample(&sample),
+    );
+    cache_stats.record(sample, prefix.snapshot.clone());
+}
+
 fn promote_scaffold_after_response(
     phase: ScaffoldPhase,
     metadata: &mut RunMetadata,
@@ -589,13 +1080,27 @@ fn promote_scaffold_after_response(
 fn save_eval_log(
     work_dir: &Path,
     state: &AgentState,
+    model: &str,
     model_name: &str,
     thinking_mode: &str,
     reasoning_effort: &str,
     metadata: &RunMetadata,
+    cache_stats: &cache::CacheStats,
+    session_id: &str,
+    cache_control_enabled: bool,
 ) {
+    let cache_summary = cache_stats.summarize();
+    let cache_control = if cache_control_enabled {
+        cache::cache_control_value()
+    } else {
+        serde_json::Value::Null
+    };
     let log = serde_json::json!({
+        "model": model,
         "model_name": model_name,
+        "session_id": session_id,
+        "cache_control_enabled": cache_control_enabled,
+        "cache_control": cache_control,
         "thinking_mode": thinking_mode,
         "reasoning_effort": reasoning_effort,
         "eval_mode": metadata.eval_mode,
@@ -622,6 +1127,10 @@ fn save_eval_log(
         "call_log": state.call_log,
         "last_benchmark": state.last_benchmark,
         "best_benchmark": state.best_benchmark,
+        "cache_hit_tokens_total": cache_summary.cache_hit_tokens_total,
+        "cache_miss_tokens_total": cache_summary.cache_miss_tokens_total,
+        "cache_hit_rate": cache_summary.cache_hit_rate,
+        "cache": cache_summary,
     });
 
     let log_path = work_dir.join("eval_log.json");
@@ -700,6 +1209,12 @@ struct SessionContext {
     /// Per-call log entries (mirrors AgentState.call_log)
     #[serde(default)]
     call_log: Vec<state::ToolCallLog>,
+    /// Prompt-cache samples accumulated so resume keeps a complete series.
+    #[serde(default)]
+    cache_stats: cache::CacheStats,
+    /// Sticky routing key persisted so resume keeps the same OpenRouter session.
+    #[serde(default)]
+    session_id: String,
 }
 
 /// Save session context to `<work_dir>/session_context.json`.
@@ -711,6 +1226,8 @@ fn save_session_context(
     thinking_mode: &str,
     reasoning_effort: &str,
     metadata: &RunMetadata,
+    cache_stats: &cache::CacheStats,
+    session_id: &str,
 ) {
     let ctx = SessionContext {
         tool_calls_used: state.tool_calls_used,
@@ -723,6 +1240,8 @@ fn save_session_context(
         last_benchmark: state.last_benchmark.clone(),
         best_benchmark: state.best_benchmark.clone(),
         call_log: state.call_log.clone(),
+        cache_stats: cache_stats.clone(),
+        session_id: session_id.to_string(),
     };
     let path = work_dir.join(SESSION_CONTEXT_FILE);
     match serde_json::to_string(&ctx) {
@@ -897,14 +1416,47 @@ async fn main() {
         std::process::exit(1);
     }
 
+    let resumed_session_id = if args.resume {
+        load_session_context(&work_dir).and_then(|ctx| {
+            if ctx.session_id.is_empty() {
+                None
+            } else {
+                Some(ctx.session_id)
+            }
+        })
+    } else {
+        None
+    };
+    let session_id = cache::resolve_session_id(
+        args.session_id.as_deref(),
+        &work_dir,
+        resumed_session_id.as_deref(),
+    );
+    let cache_control_enabled = cache::is_anthropic_model(&model);
+
     eprintln!("[agent] Starting agent loop");
     eprintln!("[agent] Model ID: {}", model);
     eprintln!("[agent] Display model name: {}", display_model_name);
     eprintln!("[agent] Work dir: {}", work_dir.display());
     eprintln!("[agent] Thinking mode: {}", args.thinking_mode);
     eprintln!("[agent] Reasoning effort: {}", args.reasoning_effort);
+    eprintln!("[agent] Stream: {}", args.stream);
+    eprintln!("[agent] API timeout: {}s", args.api_timeout_secs);
     eprintln!("[agent] Eval mode: {}", args.eval_mode);
     eprintln!("[agent] Scaffold mode: {}", args.scaffold_mode);
+    if args.enable_session_id {
+        eprintln!("[agent] session_id={} (sent)", session_id);
+    } else {
+        eprintln!("[agent] session_id={} (not sent)", session_id);
+    }
+    if cache_control_enabled {
+        eprintln!(
+            "[agent] cache_control enabled (Anthropic model detected in model id: {})",
+            model
+        );
+    } else {
+        eprintln!("[agent] cache_control disabled");
+    }
 
     if args.resume && args.continue_context.is_some() {
         eprintln!("[agent] ERROR: --resume and --continue-context are mutually exclusive");
@@ -985,10 +1537,14 @@ async fn main() {
         &args.parent_work_dir,
         &args.batch_id,
         &args.run_id,
+        &session_id,
+        cache_control_enabled,
     );
 
-    let client = reqwest::Client::new();
+    let client = build_http_client(&api_url, args.api_timeout_secs);
+    eprintln!("[agent] LLM endpoint: {}", chat_completions_url(&api_url));
     let mut state = AgentState::new(Some(args.max_tool_calls));
+    let mut cache_stats = cache::CacheStats::default();
 
     // ── Resume an interrupted session or continue from a completed parent ──
     let (mut messages, initialized) = if args.resume {
@@ -1003,6 +1559,7 @@ async fn main() {
                 state.last_benchmark = ctx.last_benchmark;
                 state.best_benchmark = ctx.best_benchmark;
                 state.call_log = ctx.call_log;
+                cache_stats = ctx.cache_stats;
                 metadata = ctx.metadata;
                 if metadata.eval_mode.is_empty() {
                     metadata.eval_mode = args.eval_mode.as_str().to_string();
@@ -1150,6 +1707,8 @@ async fn main() {
                 state.tool_calls_total,
                 state.get_status().elapsed_time_secs,
                 "tool_call_limit",
+                &session_id,
+                cache_control_enabled,
             );
             break;
         }
@@ -1166,12 +1725,21 @@ async fn main() {
         llm_request_index += 1;
         metadata.llm_requests_made = llm_request_index;
 
-        // Log LLM request
+        let extra_body = build_request_extra(
+            &args.thinking_mode,
+            &args.reasoning_effort,
+            &session_id,
+            args.enable_session_id,
+            cache_control_enabled,
+        );
+        let prefix_check =
+            inspect_request_prefix(&cache_stats, &messages, &request_tool_defs, &extra_body);
         logger.log_llm_request(
             messages.len(),
             request_phase.as_str(),
             &request_tool_names,
             context_policy,
+            &request_prefix_log(&prefix_check),
         );
 
         // Rate limit: wait if needed to respect api_interval_ms
@@ -1187,6 +1755,8 @@ async fn main() {
             }
         }
 
+        let gap_since_prev_s = last_llm_call.map(|last| last.elapsed().as_secs_f64());
+
         // Call LLM
         let llm_start = Instant::now();
         let llm_result = call_llm(
@@ -1197,10 +1767,10 @@ async fn main() {
             &model,
             &messages,
             &request_tool_defs,
-            &args.thinking_mode,
-            &args.reasoning_effort,
+            extra_body.clone(),
             args.api_interval_ms,
             args.debug,
+            args.stream,
         )
         .await;
         let llm_duration_ms = llm_start.elapsed().as_millis() as u64;
@@ -1208,8 +1778,11 @@ async fn main() {
         // from "response received" to "next request sent".
         last_llm_call = Some(Instant::now());
 
-        let response_msg = match llm_result {
-            Ok(msg) => msg,
+        let LlmOutput {
+            message: response_msg,
+            usage,
+        } = match llm_result {
+            Ok(output) => output,
             Err(e) => {
                 eprintln!("[agent] LLM API error: {}. Ending session.", e);
                 logger.log_error(&format!("LLM API error: {}", e));
@@ -1221,12 +1794,16 @@ async fn main() {
                     &args.thinking_mode,
                     &args.reasoning_effort,
                     &metadata,
+                    &cache_stats,
+                    &session_id,
                 );
                 logger.log_session_end(
                     state.tool_calls_used,
                     state.tool_calls_total,
                     state.get_status().elapsed_time_secs,
                     "llm_error",
+                    &session_id,
+                    cache_control_enabled,
                 );
                 break;
             }
@@ -1250,12 +1827,18 @@ async fn main() {
         if let Some(tool_calls) = response_msg.tool_calls {
             if tool_calls.is_empty() {
                 // No tool calls in response, treat as content-only
-                logger.log_llm_response(
+                record_llm_round(
+                    &mut cache_stats,
+                    &mut logger,
+                    llm_request_index,
                     false,
                     0,
                     response_msg.content.as_deref(),
                     reasoning_content.as_deref(),
                     llm_duration_ms,
+                    usage.as_ref(),
+                    gap_since_prev_s,
+                    &prefix_check,
                 );
                 if let Some(content) = &response_msg.content {
                     eprintln!(
@@ -1271,6 +1854,8 @@ async fn main() {
                         &args.thinking_mode,
                         &args.reasoning_effort,
                         &metadata,
+                        &cache_stats,
+                        &session_id,
                     );
                 } else {
                     eprintln!("[agent] Empty response from LLM, ending session.");
@@ -1279,19 +1864,26 @@ async fn main() {
                         state.tool_calls_total,
                         state.get_status().elapsed_time_secs,
                         "empty_response",
+                        &session_id,
+                        cache_control_enabled,
                     );
                     break;
                 }
                 continue;
             }
 
-            // Log LLM response with tool calls
-            logger.log_llm_response(
+            record_llm_round(
+                &mut cache_stats,
+                &mut logger,
+                llm_request_index,
                 true,
                 tool_calls.len(),
                 response_msg.content.as_deref(),
                 reasoning_content.as_deref(),
                 llm_duration_ms,
+                usage.as_ref(),
+                gap_since_prev_s,
+                &prefix_check,
             );
 
             // Append assistant message with tool calls
@@ -1385,6 +1977,8 @@ async fn main() {
                     &args.thinking_mode,
                     &args.reasoning_effort,
                     &metadata,
+                    &cache_stats,
+                    &session_id,
                 );
 
                 // Check if this was a finish call
@@ -1395,6 +1989,8 @@ async fn main() {
                         state.tool_calls_total,
                         state.get_status().elapsed_time_secs,
                         "finish_called",
+                        &session_id,
+                        cache_control_enabled,
                     );
                     finished = true;
                     break;
@@ -1418,6 +2014,8 @@ async fn main() {
                         state.tool_calls_total,
                         state.get_status().elapsed_time_secs,
                         "tool_call_limit",
+                        &session_id,
+                        cache_control_enabled,
                     );
                     finished = true;
                     break;
@@ -1429,12 +2027,18 @@ async fn main() {
             }
         } else if let Some(content) = response_msg.content {
             // Assistant responded with text only (no tool calls)
-            logger.log_llm_response(
+            record_llm_round(
+                &mut cache_stats,
+                &mut logger,
+                llm_request_index,
                 false,
                 0,
                 Some(&content),
                 reasoning_content.as_deref(),
                 llm_duration_ms,
+                usage.as_ref(),
+                gap_since_prev_s,
+                &prefix_check,
             );
             eprintln!("[agent] Assistant: {}", &content[..content.len().min(200)]);
             messages.push(build_assistant_content_message(&content, reasoning_content));
@@ -1446,15 +2050,23 @@ async fn main() {
                 &args.thinking_mode,
                 &args.reasoning_effort,
                 &metadata,
+                &cache_stats,
+                &session_id,
             );
         } else {
             // Unexpected: no tool calls and no content
-            logger.log_llm_response(
+            record_llm_round(
+                &mut cache_stats,
+                &mut logger,
+                llm_request_index,
                 false,
                 0,
                 None,
                 reasoning_content.as_deref(),
                 llm_duration_ms,
+                usage.as_ref(),
+                gap_since_prev_s,
+                &prefix_check,
             );
             eprintln!("[agent] Unexpected empty response from LLM. Ending session.");
             logger.log_session_end(
@@ -1462,6 +2074,8 @@ async fn main() {
                 state.tool_calls_total,
                 state.get_status().elapsed_time_secs,
                 "empty_response",
+                &session_id,
+                cache_control_enabled,
             );
             break;
         }
@@ -1471,15 +2085,43 @@ async fn main() {
     save_eval_log(
         &work_dir,
         &state,
+        &model,
         &display_model_name,
         &args.thinking_mode,
         &args.reasoning_effort,
         &metadata,
+        &cache_stats,
+        &session_id,
+        cache_control_enabled,
     );
 
     // Print final status
     let status = state.get_status();
     eprintln!("[agent] Session complete.");
+    if args.enable_session_id {
+        eprintln!("[agent] session_id={} (sent)", session_id);
+    } else {
+        eprintln!("[agent] session_id={} (not sent)", session_id);
+    }
+    if cache_control_enabled {
+        eprintln!("[agent] cache_control enabled");
+    } else {
+        eprintln!("[agent] cache_control disabled");
+    }
+    let cache_summary = cache_stats.summarize();
+    if let Some(rate) = cache_summary.cache_hit_rate {
+        eprintln!(
+            "[agent] Prompt cache: hit={} miss={} hit_rate={:.1}% (short_gap={} long_gap>={}s {})",
+            cache_summary.cache_hit_tokens_total,
+            cache_summary.cache_miss_tokens_total,
+            rate * 100.0,
+            cache_summary.short_gap.requests,
+            cache_summary.long_gap_threshold_s as u64,
+            cache_summary.long_gap.requests
+        );
+    } else {
+        eprintln!("[agent] Prompt cache: no usage fields in API responses");
+    }
     eprintln!(
         "[agent] Tool calls: {}/{}",
         status.tool_calls_used, status.tool_calls_total
@@ -1626,9 +2268,9 @@ mod tests {
                     "test-model",
                     &messages,
                     &definitions,
-                    "false",
-                    "medium",
+                    std::collections::BTreeMap::new(),
                     0,
+                    false,
                     false,
                 )
                 .await
@@ -1877,14 +2519,113 @@ mod tests {
             messages,
             tools,
             tool_choice: "auto".to_string(),
-            extra_body: std::collections::HashMap::new(),
+            stream: false,
+            extra_body: std::collections::BTreeMap::new(),
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["model"], "gpt-4");
         assert_eq!(json["tool_choice"], "auto");
+        assert!(json.get("stream").is_none());
         assert!(json["messages"].is_array());
         assert!(json["tools"].is_array());
         assert_eq!(json["tools"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn test_chat_request_includes_stream_when_true() {
+        let req = ChatRequest {
+            model: "mimo-v2.6-pro".to_string(),
+            messages: vec![build_system_message("hello")],
+            tools: Vec::new(),
+            tool_choice: "auto".to_string(),
+            stream: true,
+            extra_body: {
+                let mut extra = std::collections::BTreeMap::new();
+                apply_stream_request_options(&mut extra, true);
+                extra
+            },
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["stream"], true);
+        assert_eq!(json["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn test_parse_bool_flag() {
+        assert_eq!(parse_bool_flag("true").unwrap(), true);
+        assert_eq!(parse_bool_flag("1").unwrap(), true);
+        assert_eq!(parse_bool_flag("YES").unwrap(), true);
+        assert_eq!(parse_bool_flag("false").unwrap(), false);
+        assert_eq!(parse_bool_flag("0").unwrap(), false);
+        assert_eq!(parse_bool_flag(" OFF ").unwrap(), false);
+        assert!(parse_bool_flag("maybe").is_err());
+    }
+
+    #[test]
+    fn test_assemble_sse_content() {
+        let body = "\
+data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hello\"}}]}\n\
+\n\
+data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\
+\n\
+data: [DONE]\n";
+        let (msg, usage) = assemble_sse_chat_response(body).unwrap();
+        assert_eq!(msg.role, "assistant");
+        assert_eq!(msg.content.as_deref(), Some("Hello world"));
+        assert!(msg.tool_calls.is_none());
+        assert!(usage.is_none());
+    }
+
+    #[test]
+    fn test_assemble_sse_reasoning_content() {
+        let body = "\
+data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"The user\"}}]}\n\
+\n\
+data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" wants both\"}}]}\n\
+\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\
+\n\
+data: [DONE]\n";
+        let (msg, _) = assemble_sse_chat_response(body).unwrap();
+        assert_eq!(
+            msg.reasoning_content.as_deref(),
+            Some("The user wants both")
+        );
+        assert_eq!(msg.content.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn test_assemble_sse_tool_calls() {
+        let body = "\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\
+\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\
+\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\
+\n\
+data: [DONE]\n";
+        let (msg, _) = assemble_sse_chat_response(body).unwrap();
+        let calls = msg.tool_calls.expect("tool calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_abc");
+        assert_eq!(calls[0].call_type, "function");
+        assert_eq!(calls[0].function.name, "bash");
+        assert_eq!(calls[0].function.arguments, "{\"command\":\"ls\"}");
+    }
+
+    #[test]
+    fn test_assemble_sse_usage() {
+        let body = "\
+data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\
+\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2,\"total_tokens\":13}}\n\
+\n\
+data: [DONE]\n";
+        let (msg, usage) = assemble_sse_chat_response(body).unwrap();
+        assert_eq!(msg.content.as_deref(), Some("ok"));
+        let usage = usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, Some(11));
+        assert_eq!(usage.completion_tokens, Some(2));
     }
 
     // ─── save_eval_log test ──────────────────────────────────────────────────
@@ -1918,6 +2659,33 @@ mod tests {
     }
 
     // ─── thinking mode tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_chat_completions_url_appends_path() {
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com/"),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.deepseek.com/chat/completions"),
+            "https://api.deepseek.com/chat/completions"
+        );
+    }
+
+    #[test]
+    fn test_connect_errors_retry_faster_than_api_interval() {
+        assert_eq!(retry_backoff_ms(1, 10_000, true), 1000);
+        assert_eq!(retry_backoff_ms(2, 10_000, true), 2000);
+        assert!(retry_backoff_ms(1, 10_000, false) >= 10_000);
+    }
 
     #[test]
     fn test_thinking_mode_false() {
@@ -1985,6 +2753,86 @@ mod tests {
         assert_eq!(extra["thinking"], serde_json::json!({"type": "enabled"}));
         assert_eq!(extra["reasoning_effort"], serde_json::json!("max"));
         assert_eq!(extra.len(), 2);
+        let json = serde_json::to_string(&extra).unwrap();
+        assert!(
+            json.find("reasoning_effort").unwrap() < json.find("thinking").unwrap(),
+            "extra_body keys must be byte-stable (BTreeMap alphabetical order)"
+        );
+        assert_eq!(
+            cache::stable_json_sha256(&extra),
+            cache::stable_json_sha256(&build_thinking_extra("deepseek", "max"))
+        );
+    }
+
+    #[test]
+    fn test_chat_response_parses_deepseek_usage() {
+        let json = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 30,
+                "prompt_cache_hit_tokens": 900,
+                "prompt_cache_miss_tokens": 300
+            }
+        }"#;
+        let resp: ChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.expect("usage should parse");
+        assert_eq!(usage.prompt_tokens, Some(1200));
+        assert_eq!(usage.cache_hit_tokens(), Some(900));
+        assert_eq!(usage.cache_miss_tokens(), Some(300));
+    }
+
+    #[test]
+    fn test_chat_response_usage_optional() {
+        let json = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+        let resp: ChatResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.usage.is_none());
+    }
+
+    #[test]
+    fn test_save_eval_log_includes_cache_groups() {
+        let dir = std::env::temp_dir().join(format!("agent_cache_eval_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AgentState::new(None);
+        let mut stats = cache::CacheStats::default();
+        let prefix = cache::PrefixCheck {
+            snapshot: cache::PrefixSnapshot {
+                message_count: 2,
+                messages_sha256: "m".to_string(),
+                tools_sha256: "t".to_string(),
+                extra_sha256: "e".to_string(),
+            },
+            prefix_match_prev: Some(true),
+            tools_match_prev: Some(true),
+            extra_match_prev: Some(true),
+        };
+        let usage = cache::TokenUsage {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(10),
+            prompt_cache_hit_tokens: Some(50),
+            prompt_cache_miss_tokens: Some(950),
+            prompt_tokens_details: None,
+        };
+        let sample = cache::build_sample(3, Some(&usage), Some(500.0), &prefix);
+        stats.record(sample, prefix.snapshot);
+        save_eval_log(
+            &dir,
+            &state,
+            "deepseek-v4-flash",
+            "deepseek-v4-flash",
+            "deepseek",
+            "max",
+            &RunMetadata::default(),
+            &stats,
+            "deepseek-v4-flash-turn-1",
+            false,
+        );
+        let log: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("eval_log.json")).unwrap())
+                .unwrap();
+        assert_eq!(log["cache"]["long_gap"]["requests"], 1);
+        assert_eq!(log["cache"]["per_request"][0]["diagnosis"], "likely_full_prefix_miss");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1994,6 +2842,7 @@ mod tests {
             messages: vec![],
             tools: vec![],
             tool_choice: "auto".to_string(),
+            stream: false,
             extra_body: build_thinking_extra("gemini", "medium"),
         };
         let json = serde_json::to_value(&req).unwrap();
@@ -2008,6 +2857,7 @@ mod tests {
             messages: vec![],
             tools: vec![],
             tool_choice: "auto".to_string(),
+            stream: false,
             extra_body: build_thinking_extra("openai", "medium"),
         };
         let json = serde_json::to_value(&req).unwrap();
@@ -2023,6 +2873,7 @@ mod tests {
             messages: vec![],
             tools: vec![],
             tool_choice: "auto".to_string(),
+            stream: false,
             extra_body: build_thinking_extra("kimi", "medium"),
         };
         let json = serde_json::to_value(&req).unwrap();
@@ -2037,11 +2888,82 @@ mod tests {
             messages: vec![],
             tools: vec![],
             tool_choice: "auto".to_string(),
+            stream: false,
             extra_body: build_thinking_extra("reasoning", "xhigh"),
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["reasoning"]["effort"], "xhigh");
         assert!(json.get("extra_body").is_none());
+    }
+
+    #[test]
+    fn test_request_extra_flattens_session_id_and_cache_control() {
+        let extra = build_request_extra("reasoning", "high", "claude-fable-5-turn-1", true, true);
+        let req = ChatRequest {
+            model: "anthropic/claude-fable-5".to_string(),
+            messages: vec![],
+            tools: vec![],
+            tool_choice: "auto".to_string(),
+            stream: false,
+            extra_body: extra,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["session_id"], "claude-fable-5-turn-1");
+        assert_eq!(json["cache_control"]["type"], "ephemeral");
+        assert_eq!(json["reasoning"]["effort"], "high");
+        assert!(json.get("extra_body").is_none());
+
+        let gpt = build_request_extra("reasoning", "high", "gpt-turn-1", true, false);
+        let gpt_json = serde_json::to_value(&ChatRequest {
+            model: "openai/gpt-5.4-pro".to_string(),
+            messages: vec![],
+            tools: vec![],
+            tool_choice: "auto".to_string(),
+            stream: false,
+            extra_body: gpt,
+        })
+        .unwrap();
+        assert_eq!(gpt_json["session_id"], "gpt-turn-1");
+        assert!(gpt_json.get("cache_control").is_none());
+
+        let omitted = build_request_extra("openai", "max", "longcat-turn-1", false, false);
+        let omitted_json = serde_json::to_value(&ChatRequest {
+            model: "LongCat-2.6-Flash-Preview".to_string(),
+            messages: vec![],
+            tools: vec![],
+            tool_choice: "auto".to_string(),
+            stream: false,
+            extra_body: omitted,
+        })
+        .unwrap();
+        assert!(omitted_json.get("session_id").is_none());
+        assert_eq!(omitted_json["thinking"]["type"], "enabled");
+    }
+
+    #[test]
+    fn test_save_eval_log_includes_anthropic_cache_control() {
+        let dir = std::env::temp_dir().join(format!("agent_cc_eval_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        save_eval_log(
+            &dir,
+            &AgentState::new(None),
+            "anthropic/claude-fable-5",
+            "claude-fable-5",
+            "reasoning",
+            "high",
+            &RunMetadata::default(),
+            &cache::CacheStats::default(),
+            "claude-fable-5-turn-1",
+            true,
+        );
+        let log: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("eval_log.json")).unwrap())
+                .unwrap();
+        assert_eq!(log["model"], "anthropic/claude-fable-5");
+        assert_eq!(log["session_id"], "claude-fable-5-turn-1");
+        assert_eq!(log["cache_control_enabled"], true);
+        assert_eq!(log["cache_control"]["type"], "ephemeral");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2062,14 +2984,29 @@ mod tests {
             batch_id: "batch-1".to_string(),
             ..RunMetadata::default()
         };
-        save_eval_log(&dir, &state, "test-model", "reasoning", "xhigh", &metadata);
+        save_eval_log(
+            &dir,
+            &state,
+            "openai/gpt-5.4-pro",
+            "test-model",
+            "reasoning",
+            "xhigh",
+            &metadata,
+            &cache::CacheStats::default(),
+            "test-model-turn-1",
+            false,
+        );
 
         let log_path = dir.join("eval_log.json");
         assert!(log_path.exists());
 
         let content = std::fs::read_to_string(&log_path).unwrap();
         let log: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(log["model"], "openai/gpt-5.4-pro");
         assert_eq!(log["model_name"], "test-model");
+        assert_eq!(log["session_id"], "test-model-turn-1");
+        assert_eq!(log["cache_control_enabled"], false);
+        assert!(log["cache_control"].is_null());
         assert_eq!(log["thinking_mode"], "reasoning");
         assert_eq!(log["reasoning_effort"], "xhigh");
         assert_eq!(log["eval_mode"], "continuous-opt");
@@ -2077,6 +3014,10 @@ mod tests {
         assert_eq!(log["tool_calls_used"], 1);
         assert_eq!(log["tool_calls_total"], 50);
         assert_eq!(log["call_log"].as_array().unwrap().len(), 1);
+        assert_eq!(log["cache_hit_tokens_total"], 0);
+        assert_eq!(log["cache_miss_tokens_total"], 0);
+        assert!(log["cache_hit_rate"].is_null());
+        assert_eq!(log["cache"]["long_gap_threshold_s"], 120.0);
 
         // Cleanup
         let _ = std::fs::remove_dir_all(&dir);
@@ -2121,6 +3062,8 @@ mod tests {
             "reasoning",
             "xhigh",
             &metadata,
+            &cache::CacheStats::default(),
+            "test-session",
         );
 
         let ctx = load_session_context(&dir).expect("should load session context");
@@ -2135,6 +3078,7 @@ mod tests {
         assert_eq!(ctx.messages[0].role, "system");
         assert_eq!(ctx.messages[1].role, "user");
         assert_eq!(ctx.call_log.len(), 1);
+        assert_eq!(ctx.session_id, "test-session");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2163,6 +3107,7 @@ mod tests {
         let ctx: SessionContext = serde_json::from_str(json).unwrap();
         assert_eq!(ctx.metadata.eval_mode, "");
         assert_eq!(ctx.metadata.parent_work_dir, "");
+        assert_eq!(ctx.session_id, "");
     }
 
     #[test]

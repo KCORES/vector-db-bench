@@ -192,6 +192,17 @@ def rebuild_leaderboard(leaderboard_dir: str, output_path: str):
                 qps = 0
 
         tool_calls_used = get_tool_calls_used(entry_dir)
+        session_id = None
+        cache_control_enabled = None
+        eval_log_path = os.path.join(entry_dir, "eval_log.json")
+        if os.path.isfile(eval_log_path):
+            try:
+                with open(eval_log_path, "r", encoding="utf-8") as f:
+                    eval_log = json.load(f)
+                session_id = eval_log.get("session_id")
+                cache_control_enabled = eval_log.get("cache_control_enabled")
+            except (json.JSONDecodeError, IOError):
+                pass
 
         entry = {
             "model_name": model_name,
@@ -201,6 +212,8 @@ def rebuild_leaderboard(leaderboard_dir: str, output_path: str):
             "recall_passed": recall_passed,
             "tool_calls_used": tool_calls_used,
             "result_source": source,
+            "session_id": session_id,
+            "cache_control_enabled": cache_control_enabled,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         entries.append(entry)
